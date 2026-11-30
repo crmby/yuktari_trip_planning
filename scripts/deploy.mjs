@@ -93,7 +93,7 @@ try {
       runtime: 'node20', install: 'cd /opt/app && npm ci --omit=dev',
       start: 'cd /opt/app && node src/server.js', port: '3000', cleanDeploy: 'true',
       displayName: 'Планирование выездов', description: 'Планирование выездов сотрудников Юктари',
-      changelog: process.env.DEPLOY_CHANGELOG || 'Личные направления и воронки мастеров вместо групп; совместное назначение всех подходящих свободных мастеров. Добавлены роли администратора приложения и мастера с выбором разделов.',
+      changelog: process.env.DEPLOY_CHANGELOG || 'Для роли мастера доступны четыре отдельных раздела. Выровнены стрелки списков и крестики закрытия окон.',
       env: JSON.stringify(runtimeEnv), dataDirs: JSON.stringify([dataDir]),
     })) form.set(name, value);
     if (catalogChoice !== undefined) form.set('showInBitrix24',String(catalogChoice));

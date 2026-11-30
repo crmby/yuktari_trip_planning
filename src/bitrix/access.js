@@ -1,7 +1,7 @@
 import { AppError } from './errors.js';
 
 export const SECTIONS=['sheet','booking','masters','schedule'];
-export const MASTER_SECTIONS=['sheet','schedule'];
+export const MASTER_SECTIONS=['sheet','booking','schedule','masters'];
 export function accessFor(context,state){
   if(context.isAdmin)return {role:'admin',sections:[...SECTIONS],portalAdmin:true};
   const entry=(state.access || []).find(row=>row.userId===context.id);

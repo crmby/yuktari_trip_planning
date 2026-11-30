@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { AppError, requireId } from './errors.js';
 import { findSlot, validateDraft, minutes, time, validDate, masterIds, migrateMaster } from '../../public/js/planner.js';
 import { PLANNING_FUNNEL_IDS } from './fields.js';
-import { accessFor,requireSection,requireAdmin } from './access.js';
+import { accessFor,requireSection,requireAdmin,MASTER_SECTIONS } from './access.js';
 
 const properties = ['address', 'apartment', 'route', 'date', 'windowStart', 'windowEnd', 'duration', 'comment', 'years'];
 function cleanDraft(input) {
@@ -180,7 +180,7 @@ export function createPlanningService({ crm, store, managerIds = [], appUrl }) {
     const entries=[];
     for(const row of input.entries){
       const userId=requireId(row.userId,'сотрудника');
-      if(!['admin','master'].includes(row.role) || !Array.isArray(row.sections) || row.sections.some(s=>!['sheet','schedule'].includes(s)))throw new AppError(400,'INVALID_ACCESS','Проверьте роль и разделы сотрудника.');
+      if(!['admin','master'].includes(row.role) || !Array.isArray(row.sections) || row.sections.some(s=>!MASTER_SECTIONS.includes(s)))throw new AppError(400,'INVALID_ACCESS','Проверьте роль и разделы сотрудника.');
       const employee=(await crm.api('/users/'+userId,context)).data;
       if(!employee || employee.active===false)throw new AppError(400,'EMPLOYEE_INACTIVE','Выберите активного сотрудника Битрикс24.');
       entries.push({userId,role:row.role,sections:row.role==='master'?[...new Set(row.sections)]:[],name:[employee.lastName,employee.name,employee.secondName].filter(Boolean).join(' ')});

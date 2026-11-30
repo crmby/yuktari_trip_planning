@@ -56,7 +56,7 @@ test('права назначаются только администратор�
   const f=await setup(t),user={...context,id:'9',isAdmin:false};
   let state=await f.store.read();const entries=[{userId:'9',role:'master',sections:['schedule'],name:'Подмена'}];
   await assert.rejects(f.service.saveAccess({entries,revision:state.revision},user),{code:'APP_ADMIN_REQUIRED'});
-  for(const row of [{...entries[0],role:'owner'},{...entries[0],sections:['booking']}])await assert.rejects(f.service.saveAccess({entries:[row],revision:state.revision},context),{code:'INVALID_ACCESS'});
+  for(const row of [{...entries[0],role:'owner'},{...entries[0],sections:['access']}])await assert.rejects(f.service.saveAccess({entries:[row],revision:state.revision},context),{code:'INVALID_ACCESS'});
   await assert.rejects(f.service.saveAccess({entries:[...entries,...entries],revision:state.revision},context),{code:'DUPLICATE_ACCESS'});
   await assert.rejects(f.service.saveAccess({entries,revision:-1},context),{code:'STATE_CHANGED'});
   const result=await f.service.saveAccess({entries,revision:state.revision},context);
@@ -88,6 +88,23 @@ test('API закрывает недоступные разделы и отозв
   await f.store.transaction(async(state,persist)=>{state.access=[];await persist(state);});
   result=await poll();assert.equal(result.status,403);assert.equal((await result.json()).error.code,'ACCESS_CHANGED');
   assert.equal(f.writes.length,0);
+});
+
+test('для мастера отдельно назначаются все четыре раздела, запись разрешается только своим флажком',async t=>{
+  const f=await setup(t),user={...context,id:'9',isAdmin:false};
+  let revision=(await f.store.read()).revision;
+  for(const sections of [['masters'],['booking'],['sheet','booking','schedule','masters']]){
+    const result=await f.service.saveAccess({revision,entries:[{userId:'9',role:'master',sections}]},context);revision=result.revision;
+    assert.deepEqual((await f.service.permissions(user)).sections,sections);
+    const bootstrap=await f.service.bootstrap(user);assert.equal(bootstrap.canManage,false);assert.equal(bootstrap.state.masters.length,1);
+    if(sections.includes('booking'))await f.service.authorize(user,'/api/deals/101');
+    else await assert.rejects(f.service.authorize(user,'/api/deals/101'),{code:'SECTION_FORBIDDEN'});
+    await assert.rejects(f.service.authorize(user,'/api/settings'),{code:'APP_ADMIN_REQUIRED'});
+    await assert.rejects(f.service.authorize(user,'/api/access'),{code:'APP_ADMIN_REQUIRED'});
+  }
+  const request=await input(f);assert.equal((await f.service.save(request,user)).booking.syncState,'synced');
+  const state=await f.store.read();await f.service.saveAccess({revision:state.revision,entries:[{userId:'9',role:'master',sections:['masters']}]},context);
+  await assert.rejects(f.service.save(await input(f,'102'),user),{code:'SECTION_FORBIDDEN'});
 });
 test('авторизация проверяет сессию через VibeCode; ID, роль и URL не подтверждают вход',async()=>{
   let requests=0;

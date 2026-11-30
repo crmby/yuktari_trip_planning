@@ -202,6 +202,8 @@ function askConfirm(message, action) {
 }
 function renderMasters() {
   $('#masters-grid').innerHTML=state.masters.map(m=>'<article class="panel master-card"><h3>'+escape(m.name)+'</h3><p>'+(m.active?'Активен':'Неактивен')+'</p><p>'+routesFor(m,state).map(routeLabel).map(escape).join(', ')+'</p><p>Воронки: '+(m.funnels || []).map(id=>funnelOptions().find(f=>f.id===id)?.name || id).map(escape).join(', ')+'</p><p>'+state.bookings.filter(b=>masterIds(b).includes(m.id)&&b.status!=='cancelled').length+' назначенных выездов</p><button class="button small" type="button" data-master="'+escape(m.id)+'">Редактировать</button><button class="button small" type="button" data-schedule="'+escape(m.id)+'">График</button></article>').join('');
+  if(live && !runtimeInfo.canManage)document.querySelectorAll('#masters-grid [data-master]').forEach(button=>button.hidden=true);
+  document.querySelectorAll('#masters-grid [data-schedule]').forEach(button=>button.hidden=!canView('schedule'));
 }
 function syncMasterChecks(){
   for(const [id,name] of [['master-all-directions','directions'],['master-all-funnels','funnels']]){
@@ -212,8 +214,9 @@ function syncMasterChecks(){
 for(const [id,name] of [['master-all-directions','directions'],['master-all-funnels','funnels']])$('#'+id).addEventListener('change',e=>{document.querySelectorAll('#master-form input[name="'+name+'"]').forEach(box=>box.checked=e.target.checked);syncMasterChecks();});
 $('#master-form').addEventListener('change',syncMasterChecks);
 let accessEntries=[],accessRevision=0;
+const sectionLabels={sheet:'Маршрутный лист',booking:'Запись из сделки',schedule:'Графики',masters:'Мастера'};
 function renderAccess(){
-  $('#access-list').innerHTML=accessEntries.map(row=>'<article class="panel master-card"><h3>'+escape(row.name || 'Сотрудник №'+row.userId)+'</h3><p>'+(row.role==='admin'?'Администратор приложения':('Мастер · '+row.sections.map(s=>s==='sheet'?'Маршруты':'Графики').join(', ')))+'</p><button class="button small" type="button" data-access-edit="'+escape(row.userId)+'">Изменить</button><button class="button small" type="button" data-access-remove="'+escape(row.userId)+'">Удалить доступ</button></article>').join('');
+  $('#access-list').innerHTML=accessEntries.map(row=>'<article class="panel master-card"><h3>'+escape(row.name || 'Сотрудник №'+row.userId)+'</h3><p>'+(row.role==='admin'?'Администратор приложения':('Мастер · '+row.sections.map(s=>sectionLabels[s] || s).join(', ')))+'</p><button class="button small" type="button" data-access-edit="'+escape(row.userId)+'">Изменить</button><button class="button small" type="button" data-access-remove="'+escape(row.userId)+'">Удалить доступ</button></article>').join('');
 }
 async function loadAccess(){
   try{

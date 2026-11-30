@@ -9,7 +9,7 @@ test('позиция строки независима от клиентског
   const state = createDemoState();
   state.bookings = [];
   const result = findSlot(draft(), state);
-  assert.deepEqual(result, { masterId: 'm1', actualStart: '14:00' });
+  assert.deepEqual(result, { masterId: 'm1', masterIds:['m1'], actualStart: '14:00' });
   assert.deepEqual(findSlot(draft({ position: '09:00' }), state), result);
 });
 test('резерв учитывает длительность и 30 минут на дорогу между работами', () => {
@@ -64,26 +64,32 @@ test('начальные данные всех четырёх воронок н�
   assert.equal(new Set(state.bookings.map(b => state.deals.find(d => d.id === b.dealId).funnel)).size, 4);
   for (const booking of state.bookings) assert.deepEqual(conflicts(booking, state), [], booking.id);
 });
-test('группы поддерживают нескольких мастеров и не смешивают правила маршрута с другой группой', () => {
-  const state = createDemoState(); state.bookings = []; state.masters = [state.masters[2]];
-  state.masters[0].groupIds = ['g2', 'g1'];
-  assert.equal(findSlot(draft(), state).masterId, 'm3');
-  state.groups.find(g => g.id === 'g1').active = false;
-  assert.ok(findSlot(draft(), state).error);
-  state.groups = [
-    { id: 'a', active: true, routes: ['Минск'], types: ['company'] },
-    { id: 'b', active: true, routes: ['Светлогорск'], types: ['individual'] },
-  ];
-  state.masters[0].groupIds = ['a', 'b'];
-  assert.ok(findSlot(draft({ route: 'Минск', dealId: '90005' }), state).error);
+test('назначаются все подходящие мастера, резерв блокирует каждого, фильтры независимы от старых групп',()=>{
+  const state=createDemoState();state.bookings=[];
+  const first=state.masters[0];state.masters=[first,{...structuredClone(first),id:'m2'}, {...structuredClone(first),id:'m3',funnels:['999']},{...structuredClone(first),id:'off',exceptions:{'2026-11-25':null}}];
+  const input=draft({windowEnd:'15:00'}),slot=findSlot(input,state);
+  assert.deepEqual(slot.masterIds,['m1','m2']);state.bookings.push({...input,...slot,id:'shared',status:'planned'});
+  assert.ok(findSlot(input,state).error);assert.deepEqual(conflicts(state.bookings[0],state),[]);
+  state.masters[1].directions=[];assert.ok(conflicts(state.bookings[0],state).some(r=>r.includes('недоступен')));
 });
+
+test('выбирается общее окно с наибольшим числом мастеров, затем самое раннее',()=>{
+  const state=createDemoState();state.bookings=[];
+  const first=state.masters[0];state.masters=[first,{...structuredClone(first),id:'m2',exceptions:{'2026-11-25':{start:'15:00',end:'18:00'}}}];
+  const slot=findSlot(draft({windowEnd:'17:00'}),state);
+  assert.equal(slot.actualStart,'15:00');assert.deepEqual(slot.masterIds,['m1','m2']);
+  state.masters[0].exceptions={'2026-11-25':{start:'09:00',end:'15:00'}};
+  const disjoint=findSlot(draft({windowEnd:'17:00'}),state);
+  assert.equal(disjoint.actualStart,'14:00');assert.deepEqual(disjoint.masterIds,['m1']);
+});
+
 test('переход от ранней демо-модели сохраняет записи и соответствия мастеров', () => {
   const previous = createDemoState(); previous.schema = 1; delete previous.groups;
-  previous.masters.forEach(master => delete master.groupIds);
+  previous.masters.forEach(master => {delete master.groupIds;delete master.funnels;});
   const next = migrateDemoState(previous);
   assert.equal(next.schema, 2); assert.equal(next.bookings.length, previous.bookings.length);
-  assert.equal(next.groups.length, next.masters.length);
-  assert.equal(next.masters[0].groupIds.length, 1);
-  assert.deepEqual(next.groups[0].routes, previous.masters[0].routes);
+  assert.equal(next.groups.length, 0);
+  assert.ok(next.masters[0].funnels.length);
+  assert.deepEqual(next.masters[0].directions, previous.masters[0].routes);
   for (const booking of next.bookings) assert.deepEqual(conflicts(booking, next), []);
 });

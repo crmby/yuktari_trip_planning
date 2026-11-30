@@ -13,6 +13,7 @@ import { createApp } from '../src/app.js';
 import { version } from '../src/build.js';
 import { AppError } from '../src/bitrix/errors.js';
 import { fixture, context } from './fixtures/crm.mjs';
+import { accessFor } from '../src/bitrix/access.js';
 
 async function setup(t) {
   const directory=await mkdtemp(join(tmpdir(),'yuktari-test-'));
@@ -25,6 +26,69 @@ async function input(f,id='101') {
   const deal=await f.crm.getDeal(id,context);
   return {operationId:randomUUID(),expectedRevision:deal.revision,draft:{...deal,dealId:id,date:'2026-11-25',windowStart:'09:00',windowEnd:'10:00',duration:60,route:'81',address:'Новый адрес',apartment:'25',years:'4',comment:'Позвонить перед приездом'}};
 }
+
+test('два мастера сохраняются в общем выезде, блокируются вместе и освобождаются после отмены',async t=>{
+  const f=await setup(t);
+  await f.store.transaction(async(state,persist)=>{state.masters.push({...structuredClone(state.masters[0]),id:'m2',bitrixUserId:'9'});await persist(state);});
+  const result=await f.service.save(await input(f),context);
+  assert.deepEqual(result.booking.masterIds,['m1','m2']);
+  assert.deepEqual((await f.service.calendar('2026-11-25',null,context)).bookings[0].masterIds,['m1','m2']);
+  await assert.rejects(f.service.save(await input(f,'102'),context),{code:'NO_CAPACITY'});
+  await f.service.save({...await input(f),cancel:true},context);
+  assert.deepEqual((await f.service.save(await input(f,'102'),context)).booking.masterIds,['m1','m2']);
+});
+
+test('старые группы преобразуются в личные направления и воронки, история назначения сохраняется',async t=>{
+  const f=await setup(t);
+  await f.store.transaction(async(state,persist)=>{
+    delete state.masters[0].funnels;state.masters[0].groupIds=['old'];state.masters[0].directions=[];
+    state.groups=[{id:'old',active:true,routes:['82'],types:['individual']}];
+    state.bookings=[{id:'legacy',masterId:'m1',date:'2026-11-25',status:'done'}];await persist(state);
+  });
+  const state=await f.store.read();assert.deepEqual(state.groups,[]);
+  assert.deepEqual(state.masters[0].directions,['82']);assert.deepEqual(state.masters[0].funnels,['0','8','10']);
+  assert.deepEqual(state.bookings[0].masterIds,['m1']);assert.equal(state.bookings[0].status,'done');
+  await f.store.transaction(async(s,p)=>{delete s.masters[0].funnels;s.groups=[{id:'old',active:false,routes:['82'],types:['individual']}];await p(s);});
+  const inactive=await f.store.read();assert.deepEqual(inactive.masters[0].directions,[]);assert.deepEqual(inactive.masters[0].funnels,[]);
+});
+
+test('права назначаются только администратором, проверяются сотрудники, роли, разделы и версия',async t=>{
+  const f=await setup(t),user={...context,id:'9',isAdmin:false};
+  let state=await f.store.read();const entries=[{userId:'9',role:'master',sections:['schedule'],name:'Подмена'}];
+  await assert.rejects(f.service.saveAccess({entries,revision:state.revision},user),{code:'APP_ADMIN_REQUIRED'});
+  for(const row of [{...entries[0],role:'owner'},{...entries[0],sections:['booking']}])await assert.rejects(f.service.saveAccess({entries:[row],revision:state.revision},context),{code:'INVALID_ACCESS'});
+  await assert.rejects(f.service.saveAccess({entries:[...entries,...entries],revision:state.revision},context),{code:'DUPLICATE_ACCESS'});
+  await assert.rejects(f.service.saveAccess({entries,revision:-1},context),{code:'STATE_CHANGED'});
+  const result=await f.service.saveAccess({entries,revision:state.revision},context);
+  assert.equal(result.entries[0].name,'Сотрудник Иван');
+  assert.deepEqual((await f.service.permissions(user)).sections,['schedule']);
+  assert.equal(accessFor(context,{access:[{userId:context.id,role:'master',sections:[]}]}).portalAdmin,true);
+  await f.service.saveAccess({entries:[{userId:'9',role:'admin',sections:[]}],revision:result.revision},context);
+  const appAdmin=await f.service.authorize(user,'/api/settings');assert.equal(appAdmin.appAccess.role,'admin');
+  state=await f.store.read();await f.service.settings({revision:state.revision,masters:state.masters},appAdmin);
+});
+
+test('API закрывает недоступные разделы и отозванные результаты фоновых задач',async t=>{
+  const f=await setup(t),user={...context,id:'9',isAdmin:false};
+  let crmCalls=0;const call=async(...args)=>{crmCalls++;return f.call(...args);};
+  const server=createServer(createApp({mode:'bitrix',portal:context.portal,dataDir:f.directory,appUrl:'https://test.invalid'},{call,store:f.store,authenticate:async()=>user}));
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  t.after(()=>new Promise(resolve=>{server.close(resolve);server.closeAllConnections();}));
+  const base=`http://127.0.0.1:${server.address().port}`,headers={'x-vibe-authorization':context.authorization};
+  const bootstrap=await (await fetch(base+'/api/bootstrap',{headers})).json();
+  assert.deepEqual(bootstrap.data.appAccess.sections,[]);assert.deepEqual(bootstrap.data.state.masters,[]);assert.equal(crmCalls,0);
+  await f.store.transaction(async(state,persist)=>{state.access=[{userId:'9',role:'master',sections:['sheet','schedule']}];await persist(state);});
+  for(const path of ['/api/deals?q=test','/api/deals/101','/api/employees','/api/access'])assert.equal((await fetch(base+path,{headers})).status,403,path);
+  for(const path of ['/api/bookings','/api/settings','/api/access'])assert.equal((await fetch(base+path,{method:'POST',headers:{...headers,'Content-Type':'application/json',Origin:'https://test.invalid','X-Requested-With':'yuktari-planner'},body:JSON.stringify({isAdmin:true,role:'admin'})})).status,403,path);
+  assert.equal((await fetch(base+'/api/calendar?date=2026-11-25',{headers})).status,200);
+  const start=await (await fetch(base+'/api/bootstrap',{headers:{...headers,'X-Planner-Async':'1'}})).json();
+  const poll=()=>fetch(base+'/api/read-jobs/'+start.jobId,{headers});let result;
+  for(let i=0;i<40;i++){result=await poll();if(result.status!==202)break;await new Promise(resolve=>setTimeout(resolve,10));}
+  assert.equal(result.status,200);assert.equal((await result.json()).data.appAccess.role,'master');
+  await f.store.transaction(async(state,persist)=>{state.access=[];await persist(state);});
+  result=await poll();assert.equal(result.status,403);assert.equal((await result.json()).error.code,'ACCESS_CHANGED');
+  assert.equal(f.writes.length,0);
+});
 test('авторизация проверяет сессию через VibeCode; ID, роль и URL не подтверждают вход',async()=>{
   let requests=0;
   const call=createVibeClient({appKey:'vibe_app_test',fetchImpl:async()=>{requests++;throw new Error();}});
@@ -281,7 +345,7 @@ test('отмена очищает дату и окно сделки, сохра�
 });
 test('мастер проверяется по сотруднику CRM, сохраняет направления и доступ ограничен',async t=>{
   const f=await setup(t),state=await f.store.read();
-  await assert.rejects(f.service.settings({revision:state.revision,masters:state.masters,groups:state.groups},{...context,isAdmin:false}),{code:'MANAGER_REQUIRED'});
+  await assert.rejects(f.service.settings({revision:state.revision,masters:state.masters,groups:state.groups},{...context,isAdmin:false}),{code:'APP_ADMIN_REQUIRED'});
   const result=await f.service.settings({revision:state.revision,masters:[{...state.masters[0],name:'Поддельное имя'}],groups:state.groups},context);
   assert.equal(result.masters[0].name,'Сотрудник Иван');assert.deepEqual(result.masters[0].directions,['81']);assert.equal(f.writes.length,0);
 });

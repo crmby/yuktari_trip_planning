@@ -30,13 +30,15 @@ export function createBitrixApi(config, dependencies = {}) {
   async function execute(req, url, options = {}, suppliedBody) {
     const body = () => suppliedBody === undefined ? readBody(req) : suppliedBody;
     try {
-      const context = { ...await authenticate(req,options), ...options, portal: config.portal };
+      const context = await service.authorize({ ...await authenticate(req,options), ...options, portal: config.portal },url.pathname);
       if (req.method === 'POST') {
         const origin = config.appUrl ? new URL(config.appUrl).origin : '';
         if (!origin || req.headers.origin !== origin || req.headers['x-requested-with'] !== 'yuktari-planner') throw new AppError(403, 'CSRF_REJECTED', 'Запрос должен быть отправлен из интерфейса приложения.');
       }
       let result;
-      if (req.method === 'GET' && url.pathname === '/api/bootstrap') result = await service.bootstrap(context,{refresh:url.searchParams.get('refresh')==='1'});
+      if(url.pathname==='/api/access' && req.method==='GET')result=await service.accessList(context);
+      else if(url.pathname==='/api/access' && req.method==='POST')result=await service.saveAccess(await body(),context);
+      else if (req.method === 'GET' && url.pathname === '/api/bootstrap') result = await service.bootstrap(context,{refresh:url.searchParams.get('refresh')==='1'});
       else if (req.method === 'GET' && url.pathname === '/api/deals') result = await crm.searchDeals(url.searchParams.get('q'), context);
       else if (req.method === 'GET' && /^\/api\/deals\/[1-9]\d*$/.test(url.pathname)) result = await service.deal(url.pathname.split('/').at(-1), context);
       else if (req.method === 'GET' && url.pathname === '/api/calendar') result = await service.calendar(url.searchParams.get('date'), url.searchParams.get('cursor'), context);
@@ -50,7 +52,10 @@ export function createBitrixApi(config, dependencies = {}) {
       else if (req.method === 'POST' && url.pathname === '/api/settings') result = await service.settings(await body(), context);
       else if (req.method === 'POST' && url.pathname === '/api/placement') { await body(); result = await service.placement(context); }
       else throw new AppError(404, 'NOT_FOUND', 'Маршрут API не найден.');
-      return {status:200,body:{success:true,data:result}};
+      return {status:200,body:{success:true,data:result},guard:async()=>{
+        const current=await service.permissions(context);
+        if(JSON.stringify(current)!==JSON.stringify(context.appAccess))throw new AppError(403,'ACCESS_CHANGED','Права изменены. Переоткройте приложение.');
+      }};
     } catch (error) {
       return failure(error);
     }
@@ -60,7 +65,7 @@ export function createBitrixApi(config, dependencies = {}) {
       if (req.method === 'GET' && url.pathname === '/api/runtime') return send(res,200,{mode:'bitrix',version});
       let result;
       if (req.method === 'GET' && /^\/api\/read-jobs\/[a-f0-9-]{36}$/.test(url.pathname)) result=jobs.poll(req,url.pathname.split('/').at(-1));
-      else if(req.method==='POST' && req.headers['x-planner-async']==='1' && ['/api/bookings','/api/bookings/reconcile','/api/settings'].includes(url.pathname)){
+      else if(req.method==='POST' && req.headers['x-planner-async']==='1' && ['/api/bookings','/api/bookings/reconcile','/api/settings','/api/access'].includes(url.pathname)){
         const origin=config.appUrl ? new URL(config.appUrl).origin : '';
         if(!origin || req.headers.origin!==origin || req.headers['x-requested-with']!=='yuktari-planner')throw new AppError(403,'CSRF_REJECTED','Запрос должен быть отправлен из интерфейса приложения.');
         const input=await readBody(req),key='POST:'+url.pathname+':'+createHash('sha256').update(JSON.stringify(input)).digest('hex');
@@ -68,6 +73,7 @@ export function createBitrixApi(config, dependencies = {}) {
       }
       else if (req.method === 'GET' && req.headers['x-planner-async'] === '1') result=jobs.start(req,url.pathname+url.search,options=>execute(req,url,options));
       else result=await execute(req,url);
+      if(result.guard)await result.guard();
       send(res,result.status,result.body);
     } catch(error) { const result=failure(error); send(res,result.status,result.body); }
   };

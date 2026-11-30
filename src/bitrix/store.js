@@ -3,6 +3,7 @@ import { resolve, join, relative, isAbsolute } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { AppError } from './errors.js';
 import { fileURLToPath } from 'node:url';
+import { migrateMaster, masterIds } from '../../public/js/planner.js';
 
 export function emptyState() { return { schema: 3, revision: 0, masters: [], groups: [], bookings: [], operations: [], audit: [] }; }
 export function createStore(directory) {
@@ -23,6 +24,10 @@ export function createStore(directory) {
       if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 4 * 1024 * 1024) throw new Error();
       const value = JSON.parse(await readFile(file, 'utf8'));
       if (value.schema !== 3 || !Number.isInteger(value.revision) || !['masters', 'groups', 'bookings', 'operations', 'audit'].every(k => Array.isArray(value[k]))) throw new Error();
+      value.masters=value.masters.map(master=>migrateMaster(master,value.groups));
+      value.bookings=value.bookings.map(booking=>({...booking,masterIds:masterIds(booking)}));
+      if(value.groups.length){value.legacyGroups=value.groups;value.groups=[];}
+      value.access ||= [];
       return value;
     } catch (error) { if (error.code === 'ENOENT') return emptyState(); throw new AppError(500, 'STORE_INVALID', 'Хранилище приложения повреждено или недоступно.'); }
   }

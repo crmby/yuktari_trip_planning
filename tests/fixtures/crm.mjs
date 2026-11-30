@@ -54,7 +54,7 @@ export function fixture() {
     }
     return {data:structuredClone(value)};
   }
-  const masters = [{...createDemoState().masters[0],id:'m1',bitrixUserId:'8',groupIds:['g1'],directions:['81']}];
+  const masters = [{...createDemoState().masters[0],id:'m1',bitrixUserId:'8',groupIds:['g1'],directions:['81'],funnels:['6','0','8','10']}];
   const groups = [{id:'g1',name:'Тестовая группа',routes:['81'],types:['individual','company'],active:true}];
   return {call,crm:createCrm(call),deals,contacts,contactKeys,dealKeys,writes,masters,groups,
     setFailure(value){failDealWrite=value;},setLostReply(value){loseDealReply=value;}};

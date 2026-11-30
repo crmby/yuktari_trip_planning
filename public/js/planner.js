@@ -22,16 +22,22 @@ export function shiftFor(master, date) {
   if (Object.hasOwn(master.exceptions, date)) return master.exceptions[date];
   return master.week[new Date(`${date}T12:00:00Z`).getUTCDay()] || null;
 }
-export function groupsFor(master, state) {
-  return (state.groups || []).filter(group => group.active && master.groupIds?.includes(group.id));
+export function migrateMaster(master,groups=[],funnelIds=['6','0','8','10']) {
+  if(Array.isArray(master.funnels))return {...master,directions:[...(master.directions || [])],funnels:master.funnels.map(String)};
+  const inherited=groups.filter(g=>g.active && master.groupIds?.includes(g.id));
+  const linked=Array.isArray(master.groupIds);
+  const routes=[...new Set(linked?inherited.flatMap(g=>g.routes):master.routes || master.directions || [])];
+  const types=[...new Set(linked?inherited.flatMap(g=>g.types):master.types || [])];
+  return {...master,directions:routes.filter(r=>!master.directions?.length || master.directions.includes(r)),
+    funnels:funnelIds.filter((id,i)=>i===0?types.includes('company'):i===1?types.includes('individual'):types.length>0).map(String)};
 }
-export function routesFor(master, state) { return [...new Set(groupsFor(master, state).flatMap(group => group.routes))].filter(route => !master.directions?.length || master.directions.includes(route)); }
-export function typesFor(master, state) { return [...new Set(groupsFor(master, state).flatMap(group => group.types))]; }
-export function eligible(master, draft, deal, state) {
-  return master.active && (!master.directions?.length || master.directions.includes(draft.route)) && groupsFor(master, state).some(group => group.routes.includes(draft.route) && group.types.includes(deal.type));
+export const masterIds = booking => Array.isArray(booking.masterIds) ? booking.masterIds : booking.masterId ? [booking.masterId] : [];
+export function routesFor(master) { return master.directions || []; }
+export function eligible(master,draft,deal) {
+  return master.active && master.directions?.includes(draft.route) && master.funnels?.includes(String(deal.funnel));
 }
 function blocks(state, masterId, date, ignoreId) {
-  return state.bookings.filter(b => b.id !== ignoreId && b.masterId === masterId && b.date === date && b.status !== 'cancelled');
+  return state.bookings.filter(b => b.id !== ignoreId && masterIds(b).includes(masterId) && b.date === date && b.status !== 'cancelled');
 }
 function fits(start, duration, bookings) {
   return bookings.every(b => start >= minutes(b.actualStart) + b.duration + BUFFER || start + duration + BUFFER <= minutes(b.actualStart));
@@ -54,36 +60,34 @@ export function validateDraft(draft, state) {
   return null;
 }
 
-// Demo rule: first free 30-minute slot, whole job inside the window and shift,
-// 30 minutes between jobs. Display position never affects resource reservation.
+// Whole job inside the window and shift, 30 minutes between jobs.
+// Maximize simultaneous masters, then choose the earliest start.
 export function findSlot(draft, state, ignoreId = null) {
   const error = validateDraft(draft, state);
   if (error) return { error };
   const deal = state.deals.find(d => d.id === draft.dealId);
-  const slots = [];
-  for (const master of state.masters.filter(m => eligible(m, draft, deal, state))) {
-    const shift = shiftFor(master, draft.date);
-    if (!shift) continue;
-    const from = Math.ceil(Math.max(minutes(draft.windowStart), minutes(shift.start)) / 30) * 30;
-    const to = Math.min(minutes(draft.windowEnd), minutes(shift.end));
-    for (let start = from; start + draft.duration <= to; start += 30) {
-      if (fits(start, draft.duration, blocks(state, master.id, draft.date, ignoreId))) { slots.push({ masterId: master.id, actualStart: time(start) }); break; }
-    }
+  const candidates=state.masters.map(master=>({master,shift:shiftFor(master,draft.date)}))
+    .filter(({master,shift})=>shift && master.funnels?.includes(String(deal.funnel)) && master.directions?.includes(draft.route));
+  let best=null;
+  const from=Math.ceil(minutes(draft.windowStart)/30)*30,to=minutes(draft.windowEnd);
+  for(let start=from;start+draft.duration<=to;start+=30){
+    const available=candidates.filter(({master,shift})=>start>=minutes(shift.start) && start+draft.duration<=minutes(shift.end) && fits(start,draft.duration,blocks(state,master.id,draft.date,ignoreId))).map(c=>c.master.id).sort();
+    if(available.length && (!best || available.length>best.masterIds.length))best={masterIds:available,masterId:available[0],actualStart:time(start)};
   }
-  slots.sort((a, b) => a.actualStart.localeCompare(b.actualStart) || a.masterId.localeCompare(b.masterId));
-  return slots[0] || { error: 'Нет свободного мастера в этом окне. Измените дату, окно приезда или график.' };
+  return best || {error:'Нет свободных мастеров с подходящим графиком, воронкой и направлением.'};
 }
-export function conflicts(booking, state) {
-  if (booking.status === 'cancelled') return [];
-  const master = state.masters.find(m => m.id === booking.masterId);
-  const deal = state.deals.find(d => d.id === booking.dealId);
-  const reasons = [];
-  if (!master || !deal || !eligible(master, booking, deal, state)) reasons.push('Мастер недоступен для маршрута или типа клиента');
-  const shift = shiftFor(master, booking.date);
-  const start = minutes(booking.actualStart);
-  if (!shift || start < minutes(shift.start) || start + booking.duration > minutes(shift.end)) reasons.push('Выезд вне рабочего графика');
-  if (master && !fits(start, booking.duration, blocks(state, master.id, booking.date, booking.id))) reasons.push('Пересечение выездов с учётом дороги');
-  return reasons;
+export function conflicts(booking,state){
+  if(booking.status==='cancelled')return [];
+  const reasons=[],deal=state.deals.find(d=>d.id===booking.dealId),ids=masterIds(booking),start=minutes(booking.actualStart);
+  if(!ids.length)reasons.push('Мастер не назначен');
+  for(const id of ids){
+    const master=state.masters.find(m=>m.id===id);
+    const shift=shiftFor(master,booking.date);
+    if(!shift || start<minutes(shift.start) || start+booking.duration>minutes(shift.end))reasons.push('Выезд вне рабочего графика');
+    if(!master || !deal || !eligible(master,booking,deal,state))reasons.push('Мастер недоступен для воронки или направления');
+    if(master && !fits(start,booking.duration,blocks(state,id,booking.date,booking.id)))reasons.push('Пересечение выездов с учётом дороги');
+  }
+  return [...new Set(reasons)];
 }
 
 export function createDemoState() {
@@ -129,11 +133,13 @@ export function createDemoState() {
     booking('b7', '90007', '10:00', '10:00', '13:00', 60, 'm5', '10:00', { route: 'Гродно', date: '2026-11-26' }),
   ], audit: [] };
   state.bookings.forEach(b => { const d = deals.find(deal => deal.id === b.dealId); Object.assign(b, { city: d.city, region: d.region, district: d.district }); });
+  state.masters=state.masters.map(m=>migrateMaster(m,state.groups,['0','1','2','3']));
+  state.groups=[];
   return state;
 }
 
 export function migrateDemoState(saved) {
-  if (saved.schema !== 1) return saved;
+  if(saved.schema!==1)return {...saved,masters:saved.masters.map(m=>migrateMaster(m,saved.groups,['0','1','2','3'])),groups:[]};
   const next = structuredClone(saved);
   next.schema = 2;
   next.groups = next.masters.map((master, i) => {
@@ -146,5 +152,6 @@ export function migrateDemoState(saved) {
     const deal = next.deals.find(d => d.id === booking.dealId);
     booking.city ||= deal?.city || ''; booking.region ||= ''; booking.district ||= '';
   });
+  next.masters=next.masters.map(m=>migrateMaster(m,next.groups,['0','1','2','3']));next.groups=[];
   return next;
 }

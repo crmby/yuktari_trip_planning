@@ -27,6 +27,34 @@ async function input(f,id='101') {
   return {operationId:randomUUID(),expectedRevision:deal.revision,draft:{...deal,dealId:id,date:'2026-11-25',windowStart:'09:00',windowEnd:'10:00',duration:60,route:'81',address:'Новый адрес',apartment:'25',years:'4',comment:'Позвонить перед приездом'}};
 }
 
+test('ручные мастера создаются без сотрудников CRM и участвуют в общих назначениях',async t=>{
+  const f=await setup(t);await f.service.deleteMaster('m1',{revision:(await f.store.read()).revision},context);
+  const calls=[],crm=createCrm(async(path,options)=>{calls.push(path);if(path.startsWith('/users'))throw new Error('Manual master must not load employee');return f.call(path,options);});
+  const service=createPlanningService({crm,store:f.store,appUrl:'https://test.invalid'});
+  const manual={...f.masters[0],id:'new',source:'manual',bitrixUserId:'',name:'  Внешний мастер Иван  '};
+  let result=await service.settings({revision:(await f.store.read()).revision,masters:[manual,{...manual,id:'second',name:'Внешний мастер Ольга'}]},context);
+  const masters=result.masters.filter(m=>!m.deletedAt);assert.equal(masters.length,2);assert.equal(masters[0].name,'Внешний мастер Иван');
+  assert.equal(masters[0].bitrixUserId,'');assert.equal(masters[0].source,'manual');assert.notEqual(masters[0].id,masters[1].id);
+  assert.equal(calls.some(path=>path.startsWith('/users')),false);
+  result=await service.settings({revision:result.revision,masters:masters.map((m,i)=>({...m,name:i?'Внешний мастер Ольга':'Новое ФИО'}))},context);
+  assert.equal(result.masters.find(m=>m.id===masters[0].id).name,'Новое ФИО');
+  const saved=await service.save(await input(f),context);assert.deepEqual(saved.booking.masterIds,[...masters.map(m=>m.id)].sort());
+  const before=structuredClone((await f.store.read()).bookings);
+  await service.deleteMaster(masters[0].id,{revision:(await f.store.read()).revision},context);
+  assert.deepEqual((await f.store.read()).bookings,before);
+});
+
+test('ручной мастер требует ФИО и права администратора, привязка существующего сотрудника не подменяется',async t=>{
+  const f=await setup(t),state=await f.store.read(),manual={...f.masters[0],id:'new',source:'manual',bitrixUserId:'',name:'Внешний мастер'};
+  const save=master=>f.service.settings({revision:state.revision,masters:[...state.masters,master]},context);
+  for(const name of ['', '   ', 'x'.repeat(201),'Имя\nФамилия'])await assert.rejects(save({...manual,name}),{code:'INVALID_MASTER_NAME'});
+  await assert.rejects(save({...manual,bitrixUserId:'8'}),{code:'INVALID_MANUAL_MASTER'});
+  await assert.rejects(save({...manual,source:'other'}),{code:'INVALID_MASTER_SOURCE'});
+  await assert.rejects(f.service.settings({revision:state.revision,masters:[{...manual,id:'m1'}]},context),{code:'EMPLOYEE_IMMUTABLE'});
+  await assert.rejects(f.service.settings({revision:state.revision,masters:[manual]},{...context,isAdmin:false}),{code:'APP_ADMIN_REQUIRED'});
+  assert.equal(f.writes.length,0);
+});
+
 test('удаление сохраняет историю, закрывает новые назначения и позволяет снова добавить сотрудника',async t=>{
   const f=await setup(t);await f.service.save(await input(f),context);
   let state=await f.store.read();const originalBookings=structuredClone(state.bookings),originalOperations=structuredClone(state.operations);

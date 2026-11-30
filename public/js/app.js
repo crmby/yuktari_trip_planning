@@ -218,7 +218,7 @@ function confirmDeleteMaster(id){
   });
 }
 function renderMasters() {
-  $('#masters-grid').innerHTML=state.masters.filter(m=>!m.deletedAt).map(m=>'<article class="panel master-card"><h3>'+escape(m.name)+'</h3><p>'+(m.active?'Активен':'Неактивен')+'</p><p>'+routesFor(m,state).map(routeLabel).map(escape).join(', ')+'</p><p>Воронки: '+(m.funnels || []).map(id=>funnelOptions().find(f=>f.id===id)?.name || id).map(escape).join(', ')+'</p><p>'+state.bookings.filter(b=>masterIds(b).includes(m.id)&&b.status!=='cancelled').length+' назначенных выездов</p><button class="button small" type="button" data-master="'+escape(m.id)+'">Редактировать</button><button class="button small" type="button" data-schedule="'+escape(m.id)+'">График</button><button class="button small danger" type="button" data-master-delete="'+escape(m.id)+'">Удалить</button></article>').join('') || '<p class="empty-message">Мастеров пока нет.</p>';
+  $('#masters-grid').innerHTML=state.masters.filter(m=>!m.deletedAt).map(m=>'<article class="panel master-card"><h3>'+escape(m.name)+'</h3><p>'+(m.active?'Активен':'Неактивен')+(m.source==='manual'?' · Добавлен вручную':'')+'</p><p>'+routesFor(m,state).map(routeLabel).map(escape).join(', ')+'</p><p>Воронки: '+(m.funnels || []).map(id=>funnelOptions().find(f=>f.id===id)?.name || id).map(escape).join(', ')+'</p><p>'+state.bookings.filter(b=>masterIds(b).includes(m.id)&&b.status!=='cancelled').length+' назначенных выездов</p><button class="button small" type="button" data-master="'+escape(m.id)+'">Редактировать</button><button class="button small" type="button" data-schedule="'+escape(m.id)+'">График</button><button class="button small danger" type="button" data-master-delete="'+escape(m.id)+'">Удалить</button></article>').join('') || '<p class="empty-message">Мастеров пока нет.</p>';
   if(live && !runtimeInfo.canManage)document.querySelectorAll('#masters-grid [data-master],#masters-grid [data-master-delete]').forEach(button=>button.hidden=true);
   document.querySelectorAll('#masters-grid [data-schedule]').forEach(button=>button.hidden=!canView('schedule'));
 }
@@ -264,10 +264,22 @@ $('#access-list').addEventListener('click',event=>{
   options($('#access-employee'),[{value:row.userId,label:row.name || row.userId}]);$('#access-employee').value=row.userId;$('#access-search').value=row.name || row.userId;
   $('#access-role').value=row.role;$('#access-sections').hidden=row.role==='admin';document.querySelectorAll('#access-form input[name="accessSections"]').forEach(el=>el.checked=row.sections.includes(el.value));
 });
+function syncMasterSource(){
+  const manual=$('#master-source').value==='manual';
+  $('#master-bitrix-fields').hidden=manual;$('#master-manual-fields').hidden=!manual;
+  $('#employee-search').required=!manual;$('#employee-search').disabled=manual;
+  $('#master-name').required=manual;$('#master-name').disabled=!manual;
+  $('#master-employee').disabled=manual || Boolean(editingMaster);
+}
+$('#master-source').addEventListener('change',()=>{
+  clearTimeout(employeeTimer);++employeeGeneration;syncMasterSource();$('#master-error').hidden=true;
+  if($('#master-source').value==='bitrix' && !editingMaster)void loadEmployees('');
+});
 function openMaster(id = null) {
   editingMaster = id;
   const master = state.masters.find(m => m.id === id);
   const masterForm = $('#master-form'); masterForm.reset();
+  $('#master-source').value=master?.source || 'bitrix';$('#master-source').disabled=Boolean(master);
   $('#employee-search').value = '';
   masterForm.elements.namedItem('wialon').value = master?.wialon || '';
   $('#master-employee').disabled = Boolean(master);
@@ -276,11 +288,11 @@ function openMaster(id = null) {
   $('#master-directions').innerHTML = routeOptions().map(route => `<label class="check"><input name="directions" type="checkbox" value="${escape(route.id)}" ${master?.directions?.includes(route.id) ? 'checked' : ''}>${escape(route.label)}</label>`).join('');
   employeeResults = master ? [{id: master.bitrixUserId || String(501 + state.masters.indexOf(master)),name: master.name}] : [];
   renderEmployees(master?.bitrixUserId || employeeResults[0]?.id || '');
-  if (!master) loadEmployees('');
+  if (!master && $('#master-source').value==='bitrix') loadEmployees('');
   masterForm.elements.namedItem('name').value = master?.name || '';
   masterForm.elements.namedItem('active').checked = master ? master.active : true;
   $('#master-funnels').innerHTML=funnelOptions().map(f=>'<label class="check"><input name="funnels" type="checkbox" value="'+escape(f.id)+'" '+(master?.funnels?.includes(f.id)?'checked':'')+'>'+escape(f.name)+'</label>').join('');
-  syncMasterChecks();
+  syncMasterChecks();syncMasterSource();
   $('#master-dialog-title').textContent = master ? 'Редактирование мастера' : 'Новый мастер';
   $('#master-error').hidden = true; $('#master-dialog').showModal();
 }
@@ -382,13 +394,14 @@ $('#add-master').addEventListener('click', () => openMaster());
 $('#close-master').addEventListener('click', () => $('#master-dialog').close());
 $('#master-form').addEventListener('submit', async event => {
   event.preventDefault(); const data = new FormData(event.currentTarget);
-  const bitrixUserId = $('#master-employee').value;
-  const name = employeeResults.find(p => p.id === bitrixUserId)?.name || state.masters.find(m => m.id === editingMaster)?.name || '';
+  const source=$('#master-source').value,manual=source==='manual';
+  const bitrixUserId = manual ? '' : $('#master-employee').value;
+  const name = manual ? $('#master-name').value.trim() : employeeResults.find(p => p.id === bitrixUserId)?.name || state.masters.find(m => m.id === editingMaster)?.name || '';
   const funnels = data.getAll('funnels');
-  if (!bitrixUserId || !name) { $('#master-error').textContent = 'Выберите сотрудника Битрикс24.'; $('#master-error').hidden = false; return; }
+  if ((!manual && !bitrixUserId) || !name) { $('#master-error').textContent = manual?'Укажите ФИО мастера.':'Выберите сотрудника Битрикс24.'; $('#master-error').hidden = false; return; }
   if (await commit(next => {
     const existing = next.masters.find(m => m.id === editingMaster);
-    const changes = { name, bitrixUserId, funnels, directions: data.getAll('directions'), wialon: String(data.get('wialon') || ''), active: data.has('active') };
+    const changes = { source,name, bitrixUserId, funnels, directions: data.getAll('directions'), wialon: String(data.get('wialon') || ''), active: data.has('active') };
     if (existing) Object.assign(existing, changes);
     else next.masters.push({ ...changes, id: crypto.randomUUID(), week: structuredClone(createDemoState().masters[0].week), exceptions: {} });
   }, 'Данные мастера сохранены. Доступность и конфликты пересчитаны.')) $('#master-dialog').close();
@@ -514,13 +527,14 @@ async function commitLive(change) {
   }
 }
 function renderEmployees(selected = '') {
-  const existing = state.masters.filter(m => !m.deletedAt && m.id !== editingMaster).map(m => m.bitrixUserId || String(501 + state.masters.indexOf(m)));
+  const existing = state.masters.filter(m => !m.deletedAt && m.source!=='manual' && m.id !== editingMaster).map(m => m.bitrixUserId || String(501 + state.masters.indexOf(m)));
   options($('#master-employee'), employeeResults.filter(p => !existing.includes(p.id)).map(p => ({value:p.id,label:p.name})), 'Выберите сотрудника');
   if (selected) $('#master-employee').value = selected;
   if($('#master-employee').value){$('#employee-search').value=$('#master-employee').selectedOptions[0]?.textContent || '';$('#master-form').elements.namedItem('name').value=$('#employee-search').value;}
 }
 let employeeDirectory = null, employeeRequest = null, employeeGeneration = 0;
 async function loadEmployees(query) {
+  if($('#master-source').value==='manual')return;
   const generation=++employeeGeneration;
   $('#master-error').hidden=true;
   if(!employeeDirectory) { options($('#master-employee'),[],'Загрузка сотрудников…');$('#master-employee').disabled=true; }
@@ -531,13 +545,13 @@ async function loadEmployees(query) {
       ]);
       try{employeeDirectory=await employeeRequest;}finally{employeeRequest=null;}
     }
-    if(generation!==employeeGeneration || editingMaster)return;
+    if(generation!==employeeGeneration || editingMaster || $('#master-source').value==='manual')return;
     const words=query.toLocaleLowerCase('ru').trim().split(/\s+/).filter(Boolean);
     employeeResults=employeeDirectory.filter(p=>words.every(word=>p.name.toLocaleLowerCase('ru').includes(word)));
     $('#master-employee').disabled=false;renderEmployees();
     if(!$('#master-employee').options.length || $('#master-employee').options.length===1) { $('#master-error').textContent='Подходящие сотрудники не найдены или уже добавлены.';$('#master-error').hidden=false; }
   } catch(error) {
-    if(generation!==employeeGeneration)return;
+    if(generation!==employeeGeneration || $('#master-source').value==='manual')return;
     options($('#master-employee'),[],'Список сотрудников недоступен');$('#master-employee').disabled=true;
     $('#master-error').textContent=error.message;$('#master-error').hidden=false;
   }

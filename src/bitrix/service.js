@@ -145,10 +145,20 @@ export function createPlanningService({ crm, store, managerIds = [], appUrl }) {
       for (const inputMaster of input.masters) {
         const existing = state.masters.find(m => m.id === inputMaster.id);
         if(existing?.deletedAt)throw new AppError(409,'MASTER_DELETED','Мастер удалён. Обновите список мастеров.');
-        const userId = requireId(inputMaster.bitrixUserId, 'сотрудника');
-        if (existing && existing.bitrixUserId !== userId) throw new AppError(400, 'EMPLOYEE_IMMUTABLE', 'Для замены сотрудника создайте нового мастера; история старого должна сохраниться.');
-        const employee = (await crm.api(`/users/${userId}`, context)).data;
-        if (!employee || (employee.active === false && inputMaster.active)) throw new AppError(400, 'EMPLOYEE_INACTIVE', 'Выберите действующего сотрудника Битрикс24.');
+        const source=inputMaster.source || 'bitrix',manual=source==='manual';
+        if(!['bitrix','manual'].includes(source))throw new AppError(400,'INVALID_MASTER_SOURCE','Выберите способ добавления мастера.');
+        const userId = manual ? '' : requireId(inputMaster.bitrixUserId, 'сотрудника');
+        if(manual && inputMaster.bitrixUserId)throw new AppError(400,'INVALID_MANUAL_MASTER','У мастера, добавленного вручную, нет ID сотрудника Битрикс24.');
+        if (existing && ((existing.source || 'bitrix')!==source || (existing.bitrixUserId || '') !== userId)) throw new AppError(400, 'EMPLOYEE_IMMUTABLE', 'Для замены сотрудника или способа добавления создайте нового мастера; история старого должна сохраниться.');
+        let name;
+        if(manual){
+          name=String(inputMaster.name || '').trim();
+          if(!name || name.length>200 || /[\u0000-\u001f\u007f]/.test(name))throw new AppError(400,'INVALID_MASTER_NAME','Укажите ФИО мастера: от 1 до 200 символов, без переносов строк.');
+        }else{
+          const employee = (await crm.api(`/users/${userId}`, context)).data;
+          if (!employee || (employee.active === false && inputMaster.active)) throw new AppError(400, 'EMPLOYEE_INACTIVE', 'Выберите действующего сотрудника Битрикс24.');
+          name=[employee.lastName,employee.name,employee.secondName].filter(Boolean).join(' ');
+        }
 
         const validateShift = shift => shift === null || (shift && Number.isFinite(minutes(shift.start)) && Number.isFinite(minutes(shift.end)) && minutes(shift.start) < minutes(shift.end));
         const week = {}, exceptions = {};
@@ -163,9 +173,10 @@ export function createPlanningService({ crm, store, managerIds = [], appUrl }) {
         const directions = migrated.directions || [],funnels=migrated.funnels || [];
         if (!Array.isArray(directions) || directions.some(id => !meta.routes.some(r => r.id === id))) throw new AppError(400, 'INVALID_DIRECTIONS', 'Выберите направления из справочника маршрутов.');
         if(!Array.isArray(funnels) || funnels.some(id=>!meta.funnels.some(f=>f.id===id)))throw new AppError(400,'INVALID_FUNNELS','Выберите воронки из справочника Битрикс24.');
-        masters.push({ id: existing?.id || randomUUID(), bitrixUserId: userId, name: [employee.lastName, employee.name, employee.secondName].filter(Boolean).join(' '), active: inputMaster.active === true, funnels:[...new Set(funnels)], directions: [...new Set(directions)], wialon: String(inputMaster.wialon || '').slice(0, 100), week, exceptions });
+        masters.push({ id: existing?.id || randomUUID(), source,bitrixUserId: userId, name, active: inputMaster.active === true, funnels:[...new Set(funnels)], directions: [...new Set(directions)], wialon: String(inputMaster.wialon || '').slice(0, 100), week, exceptions });
       }
-      if (new Set(masters.map(m => m.bitrixUserId)).size !== masters.length) throw new AppError(400, 'DUPLICATE_SETTINGS', 'Сотрудник добавлен повторно.');
+      const employees=masters.filter(m=>m.bitrixUserId);
+      if (new Set(employees.map(m => m.bitrixUserId)).size !== employees.length) throw new AppError(400, 'DUPLICATE_SETTINGS', 'Сотрудник добавлен повторно.');
       if (state.masters.some(m => !m.deletedAt && !masters.some(updated => updated.id === m.id))) throw new AppError(400, 'MASTER_HISTORY_REQUIRED', 'Для удаления мастера используйте кнопку «Удалить» в его карточке.');
       masters.push(...state.masters.filter(m=>m.deletedAt));
       state.masters = masters; state.groups = [];

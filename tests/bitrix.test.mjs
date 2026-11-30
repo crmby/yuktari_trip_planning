@@ -27,6 +27,34 @@ async function input(f,id='101') {
   return {operationId:randomUUID(),expectedRevision:deal.revision,draft:{...deal,dealId:id,date:'2026-11-25',windowStart:'09:00',windowEnd:'10:00',duration:60,route:'81',address:'Новый адрес',apartment:'25',years:'4',comment:'Позвонить перед приездом'}};
 }
 
+test('удаление сохраняет историю, закрывает новые назначения и позволяет снова добавить сотрудника',async t=>{
+  const f=await setup(t);await f.service.save(await input(f),context);
+  let state=await f.store.read();const originalBookings=structuredClone(state.bookings),originalOperations=structuredClone(state.operations);
+  const deleted=await f.service.deleteMaster('m1',{revision:state.revision},context);
+  assert.ok(deleted.masters[0].deletedAt);assert.equal(deleted.masters[0].active,false);
+  state=await f.store.read();assert.deepEqual(state.bookings,originalBookings);assert.deepEqual(state.operations,originalOperations);
+  assert.equal((await f.service.bootstrap(context)).state.masters[0].name,f.masters[0].name);
+  await assert.rejects(f.service.save(await input(f,'102'),context),{code:'NO_CAPACITY'});
+  await assert.rejects(f.service.settings({revision:state.revision,masters:[{...state.masters[0],active:true,deletedAt:undefined}]},context),{code:'MASTER_DELETED'});
+  const result=await f.service.settings({revision:state.revision,masters:[{...f.masters[0],id:'new'}]},context);
+  assert.equal(result.masters.length,2);assert.equal(result.masters.filter(m=>!m.deletedAt).length,1);
+  assert.equal(result.masters.find(m=>m.deletedAt).id,'m1');assert.notEqual(result.masters.find(m=>!m.deletedAt).id,'m1');
+  assert.equal(f.writes.length,2,'удаление и настройка не меняют CRM');
+});
+
+test('удаление мастера защищено правами и версией, pending-выезды остаются неизменными',async t=>{
+  const f=await setup(t),state=await f.store.read(),user={...context,id:'9',isAdmin:false};
+  await assert.rejects(f.service.deleteMaster('m1',{revision:state.revision},user),{code:'APP_ADMIN_REQUIRED'});
+  await assert.rejects(f.service.deleteMaster('m1',{revision:-1},context),{code:'STATE_CHANGED'});
+  await assert.rejects(f.service.deleteMaster('missing',{revision:state.revision},context),{code:'MASTER_NOT_FOUND'});
+  await f.store.transaction(async(s,p)=>{s.bookings=[{id:'pending',masterIds:['other','m1'],status:'cancelled',syncState:'pending'}];await p(s);});
+  const originalBookings=structuredClone((await f.store.read()).bookings);
+  const result=await f.service.deleteMaster('m1',{revision:(await f.store.read()).revision},context);
+  assert.equal((await f.service.deleteMaster('m1',{revision:result.revision},context)).revision,result.revision);
+  assert.deepEqual((await f.store.read()).bookings,originalBookings);
+  assert.equal(f.writes.length,0);
+});
+
 test('два мастера сохраняются в общем выезде, блокируются вместе и освобождаются после отмены',async t=>{
   const f=await setup(t);
   await f.store.transaction(async(state,persist)=>{state.masters.push({...structuredClone(state.masters[0]),id:'m2',bitrixUserId:'9'});await persist(state);});

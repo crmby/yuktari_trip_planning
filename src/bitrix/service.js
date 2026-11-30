@@ -41,7 +41,7 @@ export function createPlanningService({ crm, store, managerIds = [], appUrl }) {
   async function authorize(context,path){
     const access=await permissions(context);
     if(path==='/api/bootstrap')return {...context,appAccess:access};
-    if(path==='/api/access' || path==='/api/settings' || path==='/api/employees' || path==='/api/placement')requireAdmin(access);
+    if(path==='/api/access' || path==='/api/settings' || path==='/api/employees' || path==='/api/placement' || path.startsWith('/api/masters/'))requireAdmin(access);
     else if(path==='/api/calendar')requireSection(access,'sheet');
     else requireSection(access,'booking');
     return {...context,appAccess:access};
@@ -144,6 +144,7 @@ export function createPlanningService({ crm, store, managerIds = [], appUrl }) {
       const masters = [];
       for (const inputMaster of input.masters) {
         const existing = state.masters.find(m => m.id === inputMaster.id);
+        if(existing?.deletedAt)throw new AppError(409,'MASTER_DELETED','Мастер удалён. Обновите список мастеров.');
         const userId = requireId(inputMaster.bitrixUserId, 'сотрудника');
         if (existing && existing.bitrixUserId !== userId) throw new AppError(400, 'EMPLOYEE_IMMUTABLE', 'Для замены сотрудника создайте нового мастера; история старого должна сохраниться.');
         const employee = (await crm.api(`/users/${userId}`, context)).data;
@@ -165,10 +166,24 @@ export function createPlanningService({ crm, store, managerIds = [], appUrl }) {
         masters.push({ id: existing?.id || randomUUID(), bitrixUserId: userId, name: [employee.lastName, employee.name, employee.secondName].filter(Boolean).join(' '), active: inputMaster.active === true, funnels:[...new Set(funnels)], directions: [...new Set(directions)], wialon: String(inputMaster.wialon || '').slice(0, 100), week, exceptions });
       }
       if (new Set(masters.map(m => m.bitrixUserId)).size !== masters.length) throw new AppError(400, 'DUPLICATE_SETTINGS', 'Сотрудник добавлен повторно.');
-      if (state.masters.some(m => !masters.some(updated => updated.id === m.id))) throw new AppError(400, 'MASTER_HISTORY_REQUIRED', 'Мастеров с историей нельзя удалять: используйте деактивацию.');
+      if (state.masters.some(m => !m.deletedAt && !masters.some(updated => updated.id === m.id))) throw new AppError(400, 'MASTER_HISTORY_REQUIRED', 'Для удаления мастера используйте кнопку «Удалить» в его карточке.');
+      masters.push(...state.masters.filter(m=>m.deletedAt));
       state.masters = masters; state.groups = [];
       state.audit.push({ at: new Date().toISOString(), userId: context.id, action: 'settings.saved' }); await persist(state);
       return { masters, groups:[], revision: state.revision };
+    });
+  }
+  async function deleteMaster(id,input,context){
+    requireAdmin(await permissions(context));
+    return store.transaction(async(state,persist)=>{
+      requireAdmin(accessFor(context,state));
+      if(input.revision!==state.revision)throw new AppError(409,'STATE_CHANGED','Список мастеров изменён. Нажмите «Подгрузить данные» и повторите действие.');
+      const master=state.masters.find(m=>m.id===id);
+      if(!master)throw new AppError(404,'MASTER_NOT_FOUND','Мастер не найден.');
+      if(master.deletedAt)return {masters:state.masters,revision:state.revision};
+      master.deletedAt=new Date().toISOString();master.deletedBy=context.id;master.active=false;
+      state.audit.push({at:master.deletedAt,userId:context.id,action:'master.deleted',masterId:id});await persist(state);
+      return {masters:state.masters,revision:state.revision};
     });
   }
   async function accessList(context){
@@ -217,5 +232,5 @@ export function createPlanningService({ crm, store, managerIds = [], appUrl }) {
     if(current.contactId!==operation.contactId)throw new AppError(409,'CRM_CHANGED','Контакт сделки изменён. Загрузите актуальные данные.');
     return { draft:operation.draft, cancel:operation.cancel };
   }
-  return { permissions, authorize,accessList,saveAccess, bootstrap, deal, calendar, save, reconcile, pending, settings, placement, canManage };
+  return { permissions, authorize,accessList,saveAccess,deleteMaster, bootstrap, deal, calendar, save, reconcile, pending, settings, placement, canManage };
 }

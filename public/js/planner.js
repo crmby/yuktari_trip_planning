@@ -18,7 +18,7 @@ export function validDate(date) {
   return /^\d{4}-\d{2}-\d{2}$/.test(date || '') && !Number.isNaN(Date.parse(`${date}T12:00:00Z`)) && new Date(`${date}T12:00:00Z`).toISOString().slice(0, 10) === date;
 }
 export function shiftFor(master, date) {
-  if (!master?.active || !validDate(date)) return null;
+  if (!master?.active || master.deletedAt || !validDate(date)) return null;
   if (Object.hasOwn(master.exceptions, date)) return master.exceptions[date];
   return master.week[new Date(`${date}T12:00:00Z`).getUTCDay()] || null;
 }
@@ -34,7 +34,7 @@ export function migrateMaster(master,groups=[],funnelIds=['6','0','8','10']) {
 export const masterIds = booking => Array.isArray(booking.masterIds) ? booking.masterIds : booking.masterId ? [booking.masterId] : [];
 export function routesFor(master) { return master.directions || []; }
 export function eligible(master,draft,deal) {
-  return master.active && master.directions?.includes(draft.route) && master.funnels?.includes(String(deal.funnel));
+  return master.active && !master.deletedAt && master.directions?.includes(draft.route) && master.funnels?.includes(String(deal.funnel));
 }
 function blocks(state, masterId, date, ignoreId) {
   return state.bookings.filter(b => b.id !== ignoreId && masterIds(b).includes(masterId) && b.date === date && b.status !== 'cancelled');
@@ -82,6 +82,7 @@ export function conflicts(booking,state){
   if(!ids.length)reasons.push('Мастер не назначен');
   for(const id of ids){
     const master=state.masters.find(m=>m.id===id);
+    if(master?.deletedAt || !master)continue;
     const shift=shiftFor(master,booking.date);
     if(!shift || start<minutes(shift.start) || start+booking.duration>minutes(shift.end))reasons.push('Выезд вне рабочего графика');
     if(!master || !deal || !eligible(master,booking,deal,state))reasons.push('Мастер недоступен для воронки или направления');

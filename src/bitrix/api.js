@@ -36,7 +36,8 @@ export function createBitrixApi(config, dependencies = {}) {
         if (!origin || req.headers.origin !== origin || req.headers['x-requested-with'] !== 'yuktari-planner') throw new AppError(403, 'CSRF_REJECTED', 'Запрос должен быть отправлен из интерфейса приложения.');
       }
       let result;
-      if(url.pathname==='/api/access' && req.method==='GET')result=await service.accessList(context);
+      if(req.method==='POST' && /^\/api\/masters\/[a-zA-Z0-9-]{1,80}\/delete$/.test(url.pathname))result=await service.deleteMaster(url.pathname.split('/')[3],await body(),context);
+      else if(url.pathname==='/api/access' && req.method==='GET')result=await service.accessList(context);
       else if(url.pathname==='/api/access' && req.method==='POST')result=await service.saveAccess(await body(),context);
       else if (req.method === 'GET' && url.pathname === '/api/bootstrap') result = await service.bootstrap(context,{refresh:url.searchParams.get('refresh')==='1'});
       else if (req.method === 'GET' && url.pathname === '/api/deals') result = await crm.searchDeals(url.searchParams.get('q'), context);
@@ -65,7 +66,7 @@ export function createBitrixApi(config, dependencies = {}) {
       if (req.method === 'GET' && url.pathname === '/api/runtime') return send(res,200,{mode:'bitrix',version});
       let result;
       if (req.method === 'GET' && /^\/api\/read-jobs\/[a-f0-9-]{36}$/.test(url.pathname)) result=jobs.poll(req,url.pathname.split('/').at(-1));
-      else if(req.method==='POST' && req.headers['x-planner-async']==='1' && ['/api/bookings','/api/bookings/reconcile','/api/settings','/api/access'].includes(url.pathname)){
+      else if(req.method==='POST' && req.headers['x-planner-async']==='1' && (['/api/bookings','/api/bookings/reconcile','/api/settings','/api/access'].includes(url.pathname) || /^\/api\/masters\/[a-zA-Z0-9-]{1,80}\/delete$/.test(url.pathname))){
         const origin=config.appUrl ? new URL(config.appUrl).origin : '';
         if(!origin || req.headers.origin!==origin || req.headers['x-requested-with']!=='yuktari-planner')throw new AppError(403,'CSRF_REJECTED','Запрос должен быть отправлен из интерфейса приложения.');
         const input=await readBody(req),key='POST:'+url.pathname+':'+createHash('sha256').update(JSON.stringify(input)).digest('hex');

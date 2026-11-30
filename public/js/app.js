@@ -68,9 +68,9 @@ function renderSelectors(selectedDealId = contextId || field('dealId').value) {
   options($('#booking-route'), routes);
   options($('#city-filter'), [...new Set(state.deals.map(d => d.city).concat(state.bookings.map(b => b.city)).filter(Boolean))].sort().map(city => ({ value: city, label: city })), 'Все города');
   options($('#funnel-filter'), funnelOptions().map(f => ({ value: f.id, label:f.name })), 'Все воронки');
-  const masters = state.masters.map(m => ({ value: m.id, label: m.name + (m.active ? '' : ' · неактивен') }));
-  options($('#master-filter'), masters, 'Все мастера');
+  const masters = state.masters.filter(m=>!m.deletedAt).map(m => ({ value: m.id, label: m.name + (m.active ? '' : ' · неактивен') }));
   options($('#schedule-master'), masters);
+  options($('#master-filter'), state.masters.map(m=>({value:m.id,label:m.name+(m.deletedAt?' · удалён':m.active?'':' · неактивен')})), 'Все мастера');
   const choices = [...new Map((live ? [...dealResults,...state.deals.filter(d=>d.id===selectedDealId)] : state.deals).map(d => [d.id, d])).values()];
   options($('#booking-deal'), choices.map(d => ({ value: d.id, label: `№${d.id} · ${d.title || d.client}` })), live ? 'Найдите и выберите сделку' : undefined);
 }
@@ -113,7 +113,10 @@ function filteredBookings() {
 }
 function bookingRow(b, index) {
   const deal = state.deals.find(d => d.id === b.dealId);
-  const master = {name:masterIds(b).map(id=>state.masters.find(m=>m.id===id)?.name || 'Неизвестный мастер').join(', ')};
+  const master = {name:masterIds(b).map(id=>{
+    const employee=state.masters.find(m=>m.id===id);
+    return !employee ? 'Сотрудник удален' : employee.name+(employee.deletedAt?' · Сотрудник удален':'');
+  }).join(', ')};
   const errors = conflicts(b, state);
   return `<tr class="${b.special ? 'row-special ' : ''}${errors.length ? 'row-conflict ' : ''}${b.status === 'cancelled' ? 'row-cancelled' : ''}">
     <td class="slot-cell">${escape(b.position)}<span class="slot-index">№ ${index}</span></td><td>${escape(b.years || '—')}</td>
@@ -200,9 +203,23 @@ async function editBooking(id) {
 function askConfirm(message, action) {
   $('#confirm-text').textContent = message; pendingConfirm = action; $('#confirm-dialog').showModal();
 }
+function confirmDeleteMaster(id){
+  const master=state.masters.find(m=>m.id===id && !m.deletedAt);
+  if(!master || (live && !runtimeInfo.canManage))return;
+  askConfirm('Удалить мастера «'+master.name+'»? Он исчезнет из списка и не будет назначаться на новые выезды. Существующие выезды сохранятся с пометкой «Сотрудник удален».',async()=>{
+    try{
+      if(live){
+        const result=await api('/masters/'+encodeURIComponent(id)+'/delete',{revision:state.revision});
+        Object.assign(state,result);renderAll();updateAvailability();notify('Мастер удалён.');
+      }else await commit(next=>{
+        const current=next.masters.find(m=>m.id===id);current.deletedAt=new Date().toISOString();current.active=false;
+      },'Мастер удалён. История выездов сохранена.');
+    }catch(error){notify(error.message,true);}
+  });
+}
 function renderMasters() {
-  $('#masters-grid').innerHTML=state.masters.map(m=>'<article class="panel master-card"><h3>'+escape(m.name)+'</h3><p>'+(m.active?'Активен':'Неактивен')+'</p><p>'+routesFor(m,state).map(routeLabel).map(escape).join(', ')+'</p><p>Воронки: '+(m.funnels || []).map(id=>funnelOptions().find(f=>f.id===id)?.name || id).map(escape).join(', ')+'</p><p>'+state.bookings.filter(b=>masterIds(b).includes(m.id)&&b.status!=='cancelled').length+' назначенных выездов</p><button class="button small" type="button" data-master="'+escape(m.id)+'">Редактировать</button><button class="button small" type="button" data-schedule="'+escape(m.id)+'">График</button></article>').join('');
-  if(live && !runtimeInfo.canManage)document.querySelectorAll('#masters-grid [data-master]').forEach(button=>button.hidden=true);
+  $('#masters-grid').innerHTML=state.masters.filter(m=>!m.deletedAt).map(m=>'<article class="panel master-card"><h3>'+escape(m.name)+'</h3><p>'+(m.active?'Активен':'Неактивен')+'</p><p>'+routesFor(m,state).map(routeLabel).map(escape).join(', ')+'</p><p>Воронки: '+(m.funnels || []).map(id=>funnelOptions().find(f=>f.id===id)?.name || id).map(escape).join(', ')+'</p><p>'+state.bookings.filter(b=>masterIds(b).includes(m.id)&&b.status!=='cancelled').length+' назначенных выездов</p><button class="button small" type="button" data-master="'+escape(m.id)+'">Редактировать</button><button class="button small" type="button" data-schedule="'+escape(m.id)+'">График</button><button class="button small danger" type="button" data-master-delete="'+escape(m.id)+'">Удалить</button></article>').join('') || '<p class="empty-message">Мастеров пока нет.</p>';
+  if(live && !runtimeInfo.canManage)document.querySelectorAll('#masters-grid [data-master],#masters-grid [data-master-delete]').forEach(button=>button.hidden=true);
   document.querySelectorAll('#masters-grid [data-schedule]').forEach(button=>button.hidden=!canView('schedule'));
 }
 function syncMasterChecks(){
@@ -268,7 +285,7 @@ function openMaster(id = null) {
   $('#master-error').hidden = true; $('#master-dialog').showModal();
 }
 const dayNames = ['Воскресенье', 'Понедельник', 'Вторник', 'Среда', 'Четверг', 'Пятница', 'Суббота'];
-function selectedMaster() { return state.masters.find(m => m.id === $('#schedule-master').value) || state.masters[0]; }
+function selectedMaster() { return state.masters.find(m => !m.deletedAt && m.id === $('#schedule-master').value) || state.masters.find(m=>!m.deletedAt); }
 function renderSchedule() {
   const master = selectedMaster();
   if (!master) { $('#week-grid').innerHTML = '<p class="muted">Сначала добавьте мастера из сотрудников Битрикс24.</p>'; $('#month-grid').innerHTML = ''; $('#exceptions-list').textContent = 'Мастер не выбран.'; $('#schedule-conflicts').hidden = true; $('#week-form').querySelector('button[type=submit]').disabled = true; $('#exception-form').querySelectorAll('input,select,button').forEach(el=>el.disabled=true); return; }
@@ -315,6 +332,7 @@ document.addEventListener('click', event => {
   if (button.dataset.new) { if (live && contextId) loadLiveDeal(contextId); else { resetBooking(button.dataset.new); showView('booking'); } }
   if (button.dataset.edit) editBooking(button.dataset.edit);
   if (button.dataset.master) openMaster(button.dataset.master);
+  if(button.dataset.masterDelete)confirmDeleteMaster(button.dataset.masterDelete);
 
   if (button.dataset.schedule) { $('#schedule-master').value = button.dataset.schedule; showView('schedule'); }
   if (button.dataset.exception) { $('#exception-date').value = button.dataset.exception; month = button.dataset.exception.slice(0, 7); loadException(); renderMonth(); }
@@ -486,7 +504,7 @@ async function commitLive(change) {
       mergeDeal(result); pendingSync = null;
       renderAll(); notify('Выезд сохранён.');tripUpdates?.postMessage('changed');
     } else {
-      const result = await api('/settings', { revision: state.revision, masters: next.masters });
+      const result = await api('/settings', { revision: state.revision, masters: next.masters.filter(m=>!m.deletedAt) });
       Object.assign(state, result); renderAll(); notify('Настройки сохранены на сервере приложения.');
     }
     return true;
@@ -496,7 +514,7 @@ async function commitLive(change) {
   }
 }
 function renderEmployees(selected = '') {
-  const existing = state.masters.filter(m => m.id !== editingMaster).map(m => m.bitrixUserId || String(501 + state.masters.indexOf(m)));
+  const existing = state.masters.filter(m => !m.deletedAt && m.id !== editingMaster).map(m => m.bitrixUserId || String(501 + state.masters.indexOf(m)));
   options($('#master-employee'), employeeResults.filter(p => !existing.includes(p.id)).map(p => ({value:p.id,label:p.name})), 'Выберите сотрудника');
   if (selected) $('#master-employee').value = selected;
   if($('#master-employee').value){$('#employee-search').value=$('#master-employee').selectedOptions[0]?.textContent || '';$('#master-form').elements.namedItem('name').value=$('#employee-search').value;}

@@ -83,6 +83,15 @@ test('выбирается общее окно с наибольшим числ�
   assert.equal(disjoint.actualStart,'14:00');assert.deepEqual(disjoint.masterIds,['m1']);
 });
 
+test('удаление мастера сохраняет выезды без новых конфликтов и исключает его из новых назначений',()=>{
+  const state=createDemoState(),original=structuredClone(state.bookings);
+  const master=state.masters[0];master.deletedAt='2026-11-30T09:00:00Z';master.active=false;
+  assert.deepEqual(state.bookings,original);
+  for(const booking of state.bookings.filter(b=>b.masterId===master.id))assert.deepEqual(conflicts(booking,state),[]);
+  const slot=findSlot(draft({windowStart:'15:00',windowEnd:'17:00'}),state);
+  assert.ok(slot.error || !slot.masterIds.includes(master.id));
+});
+
 test('переход от ранней демо-модели сохраняет записи и соответствия мастеров', () => {
   const previous = createDemoState(); previous.schema = 1; delete previous.groups;
   previous.masters.forEach(master => {delete master.groupIds;delete master.funnels;});

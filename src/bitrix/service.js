@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { AppError, requireId } from './errors.js';
 import { findSlot, validateDraft, minutes, time, validDate, masterIds, migrateMaster,assignmentError } from '../../public/js/planner.js';
 import { PLANNING_FUNNEL_IDS } from './fields.js';
-import { accessFor,requireSection,requireAdmin,MASTER_SECTIONS } from './access.js';
+import { accessFor,accessRows,requireSection,requireAdmin,MASTER_SECTIONS } from './access.js';
 
 const properties = ['address', 'apartment', 'route', 'date', 'windowStart', 'windowEnd', 'duration', 'comment', 'years'];
 function cleanDraft(input) {
@@ -290,7 +290,7 @@ export function createPlanningService({ crm, store, managerIds = [], appUrl }) {
     });
   }
   async function accessList(context){
-    const state=await store.read();requireAdmin(accessFor(context,state));return {entries:state.access || [],revision:state.revision};
+    const state=await store.read();requireAdmin(accessFor(context,state));return {entries:accessRows(state),revision:state.revision};
   }
   async function saveAccess(input,context){
     requireAdmin(await permissions(context));
@@ -307,7 +307,7 @@ export function createPlanningService({ crm, store, managerIds = [], appUrl }) {
     return store.transaction(async(state,persist)=>{
       requireAdmin(accessFor(context,state));
       if(state.revision!==input.revision)throw new AppError(409,'STATE_CHANGED','Права изменены. Перезагрузите список доступов.');
-      state.access=entries;state.audit.push({at:new Date().toISOString(),userId:context.id,action:'access.saved'});await persist(state);return {entries,revision:state.revision};
+      state.access=entries;state.audit.push({at:new Date().toISOString(),userId:context.id,action:'access.saved'});await persist(state);return {entries:accessRows(state),revision:state.revision};
     });
   }
   async function placement(context) {

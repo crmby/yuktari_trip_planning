@@ -86,7 +86,7 @@ test('API календаря проверяет права и CSRF, фоново
 
 test('2/7: сервер не пишет CRM без адреса, длительности или подходящих мастеров',async t=>{
  const f=await setup(t);
- for(const changes of [{address:''},{duration:0},{duration:45},{route:'82'}]){
+ for(const changes of [{address:''},{duration:''},{duration:undefined},{duration:0},{duration:45},{route:'82'}]){
   const request=await input(f);Object.assign(request.draft,changes);
   await assert.rejects(f.service.save(request,context),{code:changes.route?'NO_CAPACITY':'INVALID_BOOKING'});
  }
@@ -194,6 +194,30 @@ test('старые группы преобразуются в личные на�
   const inactive=await f.store.read();assert.deepEqual(inactive.masters[0].directions,[]);assert.deepEqual(inactive.masters[0].funnels,[]);
 });
 
+test('список прав включает мастеров по умолчанию, сохранение ограничивает реальный доступ и переживает перечитывание',async t=>{
+ const f=await setup(t),master={...context,id:'8',isAdmin:false};
+ let list=await f.service.accessList(context);assert.equal(list.entries.find(row=>row.userId==='8').role,'admin');
+ assert.equal((await f.service.authorize(master,'/api/settings')).appAccess.role,'admin');
+ const saved=await f.service.saveAccess({revision:list.revision,entries:[{userId:'8',role:'master',sections:['schedule','masters']}]},context);
+ assert.deepEqual((await f.service.permissions(master)).sections,['schedule','masters']);
+ await assert.rejects(f.service.authorize(master,'/api/settings'),{code:'APP_ADMIN_REQUIRED'});
+ await assert.rejects(f.service.accessList(master),{code:'APP_ADMIN_REQUIRED'});
+ list=await f.service.accessList(context);assert.equal(list.revision,saved.revision);assert.equal(list.entries[0].role,'master');
+ const reopened=createPlanningService({crm:f.crm,store:createStore(f.directory)});assert.deepEqual((await reopened.permissions(master)).sections,['schedule','masters']);
+ await f.service.saveAccess({revision:list.revision,entries:[{userId:'8',role:'admin',sections:[]}]},context);
+ assert.equal((await reopened.permissions(master)).role,'admin');assert.equal(f.writes.length,0);
+});
+
+test('ограничение собственных прав сохраняется, прежний административный ответ не выдаётся',async t=>{
+ const f=await setup(t),user={...context,id:'8',isAdmin:false};
+ const server=createServer(createApp({mode:'bitrix',portal:context.portal,dataDir:f.directory,appUrl:'https://test.invalid'},{call:f.call,store:f.store,authenticate:async()=>user}));
+ await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));t.after(()=>new Promise(resolve=>{server.close(resolve);server.closeAllConnections();}));
+ const base=`http://127.0.0.1:${server.address().port}`,response=await fetch(base+'/api/access',{method:'POST',headers:{'Content-Type':'application/json',Origin:'https://test.invalid','X-Requested-With':'yuktari-planner'},body:JSON.stringify({revision:(await f.store.read()).revision,entries:[{userId:'8',role:'master',sections:['schedule']}]})});
+ assert.equal(response.status,403);assert.equal((await response.json()).error.code,'ACCESS_CHANGED');
+ const fresh=await (await fetch(base+'/api/bootstrap')).json();assert.deepEqual(fresh.data.appAccess.sections,['schedule']);assert.equal(fresh.data.canManage,false);
+ assert.equal((await fetch(base+'/api/access')).status,403);
+});
+
 test('права назначаются только администратором, проверяются сотрудники, роли, разделы и версия',async t=>{
   const f=await setup(t),user={...context,id:'9',isAdmin:false};
   let state=await f.store.read();const entries=[{userId:'9',role:'master',sections:['schedule'],name:'Подмена'}];
@@ -202,7 +226,7 @@ test('права назначаются только администратор�
   await assert.rejects(f.service.saveAccess({entries:[...entries,...entries],revision:state.revision},context),{code:'DUPLICATE_ACCESS'});
   await assert.rejects(f.service.saveAccess({entries,revision:-1},context),{code:'STATE_CHANGED'});
   const result=await f.service.saveAccess({entries,revision:state.revision},context);
-  assert.equal(result.entries[0].name,'Сотрудник Иван');
+  assert.equal(result.entries.find(row=>row.userId==='9').name,'Сотрудник Иван');
   assert.deepEqual((await f.service.permissions(user)).sections,['schedule']);
   assert.equal(accessFor(context,{access:[{userId:context.id,role:'master',sections:[]}]}).portalAdmin,true);
   await f.service.saveAccess({entries:[{userId:'9',role:'admin',sections:[]}],revision:result.revision},context);

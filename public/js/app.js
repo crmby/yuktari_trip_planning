@@ -238,7 +238,7 @@ function fillBooking(values) {
   form.reset();
   for (const [name, value] of Object.entries(values)) {
     const control = field(name);
-    if (control) { if (control.type === 'checkbox') control.checked = Boolean(value); else control.value = value; }
+    if (control) { if (control.type === 'checkbox') control.checked = Boolean(value); else control.value = name==='duration' && (value==null || value==='') ? 30 : value; }
   }
   if(live && values.dealId){const d=state.deals.find(d=>d.id===values.dealId);$('#deal-search').value=d ? '№'+d.id+' · '+(d.title||d.client) : '';}
   renderDealInfo(); updateAvailability();
@@ -296,39 +296,40 @@ function syncMasterChecks(){
 }
 for(const [id,name] of [['master-all-directions','directions'],['master-all-funnels','funnels']])$('#'+id).addEventListener('change',e=>{document.querySelectorAll('#master-form input[name="'+name+'"]').forEach(box=>box.checked=e.target.checked);syncMasterChecks();});
 $('#master-form').addEventListener('change',syncMasterChecks);
-let accessEntries=[],accessRevision=0;
+let accessEntries=[],accessRevision=0,accessLoading=false;
 const sectionLabels={sheet:'Маршрутный лист',booking:'Запись из сделки',schedule:'Графики',masters:'Мастера'};
 function renderAccess(){
-  $('#access-list').innerHTML=accessEntries.map(row=>'<article class="panel master-card"><h3>'+escape(row.name || 'Сотрудник №'+row.userId)+'</h3><p>'+(row.role==='admin'?'Администратор приложения':('Мастер · '+row.sections.map(s=>sectionLabels[s] || s).join(', ')))+'</p><button class="button small" type="button" data-access-edit="'+escape(row.userId)+'">Изменить</button><button class="button small" type="button" data-access-remove="'+escape(row.userId)+'">Удалить доступ</button></article>').join('');
+  $('#access-list').innerHTML=accessEntries.length ? accessEntries.map(row=>{
+    const name=escape(row.name || 'Сотрудник №'+row.userId),admin=row.role==='admin';
+    return '<article class="access-row" data-access-user="'+escape(row.userId)+'"><h3>'+name+'</h3><label>Роль<select aria-label="Роль — '+name+'" data-access-role><option value="admin" '+(admin?'selected':'')+'>Админ</option><option value="master" '+(!admin?'selected':'')+'>Мастер</option></select></label><fieldset><legend>Доступные разделы</legend><div class="access-sections">'+Object.entries(sectionLabels).map(([id,label])=>'<label class="check"><input type="checkbox" value="'+id+'" '+(admin || row.sections.includes(id)?'checked':'')+' '+(admin?'disabled':'')+'>'+label+'</label>').join('')+'</div><p class="field-help" data-access-help>'+(admin?'Все разделы и настройки приложения.':'Настройки доступны администратору приложения.')+'</p></fieldset></article>';
+  }).join('') : '<p class="muted">Добавьте мастеров в разделе «Мастера», чтобы настроить их права.</p>';
+  $('#save-access').disabled=accessLoading || !accessEntries.length;
 }
 async function loadAccess(){
+  if(accessLoading)return;
+  accessLoading=true;$('#save-access').disabled=true;
   try{
     const result=await api('/access');accessEntries=result.entries;accessRevision=result.revision;renderAccess();
-    employeeDirectory ||= await api('/employees?q=');
-    options($('#access-employee'),employeeDirectory.map(p=>({value:p.id,label:p.name})),'Выберите сотрудника');
   }catch(error){notify(error.message,true);}
+  finally{accessLoading=false;$('#save-access').disabled=!accessEntries.length;}
 }
-$('#access-search').addEventListener('input',e=>{
-  const q=e.target.value.toLocaleLowerCase('ru').trim();
-  options($('#access-employee'),(employeeDirectory || []).filter(p=>q.split(/\s+/).every(w=>p.name.toLocaleLowerCase('ru').includes(w))).map(p=>({value:p.id,label:p.name})),'Выберите сотрудника');
+$('#access-list').addEventListener('change',event=>{
+  if(!event.target.matches('[data-access-role]'))return;
+  const row=event.target.closest('[data-access-user]'),admin=event.target.value==='admin';
+  row.querySelectorAll('input[type="checkbox"]').forEach(box=>{box.disabled=admin;if(admin)box.checked=true;});
+  row.querySelector('[data-access-help]').textContent=admin?'Все разделы и настройки приложения.':'Настройки доступны администратору приложения.';
 });
-$('#access-role').addEventListener('change',()=>$('#access-sections').hidden=$('#access-role').value==='admin');
 async function persistAccess(entries){
+  if(accessLoading)return;
+  accessLoading=true;$('#save-access').disabled=true;
   try{const result=await api('/access',{entries,revision:accessRevision});accessEntries=result.entries;accessRevision=result.revision;state.revision=result.revision;renderAccess();notify('Права сохранены.');}
-  catch(error){notify(error.message,true);}
+  catch(error){if(error.code==='ACCESS_CHANGED'){accessEntries=[];await initializeRuntime();notify('Права изменены. Доступ обновлён.');}else notify(error.message,true);}
+  finally{accessLoading=false;$('#save-access').disabled=!accessEntries.length;}
 }
 $('#access-form').addEventListener('submit',async event=>{
-  event.preventDefault();const userId=$('#access-employee').value,role=$('#access-role').value;
-  if(!userId){notify('Выберите сотрудника из списка.',true);return;}
-  const sections=role==='master'?[...document.querySelectorAll('#access-form input[name="accessSections"]:checked')].map(el=>el.value):[];
-  await persistAccess([...accessEntries.filter(r=>r.userId!==userId),{userId,role,sections}]);
-});
-$('#access-list').addEventListener('click',event=>{
-  const button=event.target.closest('button');if(!button)return;
-  const id=button.dataset.accessEdit || button.dataset.accessRemove,row=accessEntries.find(r=>r.userId===id);if(!row)return;
-  if(button.dataset.accessRemove){askConfirm('Удалить доступ сотрудника к приложению?',()=>persistAccess(accessEntries.filter(r=>r.userId!==id)));return;}
-  options($('#access-employee'),[{value:row.userId,label:row.name || row.userId}]);$('#access-employee').value=row.userId;$('#access-search').value=row.name || row.userId;
-  $('#access-role').value=row.role;$('#access-sections').hidden=row.role==='admin';document.querySelectorAll('#access-form input[name="accessSections"]').forEach(el=>el.checked=row.sections.includes(el.value));
+  event.preventDefault();
+  const entries=[...document.querySelectorAll('#access-list [data-access-user]')].map(row=>{const role=row.querySelector('[data-access-role]').value;return {userId:row.dataset.accessUser,role,sections:role==='master'?[...row.querySelectorAll('input:checked')].map(box=>box.value):[]};});
+  if(entries.length)await persistAccess(entries);
 });
 function syncMasterSource(){
   const manual=$('#master-source').value==='manual';
@@ -659,7 +660,6 @@ async function initializeRuntime() {
 $('#retry-connection').addEventListener('click', () => initializeRuntime());
 createPicker($('#deal-search'),$('#booking-deal'));
 createPicker($('#employee-search'),$('#master-employee'));
-createPicker($('#access-search'),$('#access-employee'));
 const scheduleUI=setupSchedule({saveCalendar,state:()=>state,canManage:()=>!live || Boolean(runtimeInfo.canManage),routeOptions,notify,escape,dateLabel});
 renderAll(); resetBooking();
 void initializeRuntime();

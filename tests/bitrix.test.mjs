@@ -27,6 +27,63 @@ async function input(f,id='101') {
   return {operationId:randomUUID(),expectedRevision:deal.revision,draft:{...deal,dealId:id,date:'2026-11-25',windowStart:'09:00',windowEnd:'10:00',duration:60,route:'81',address:'Новый адрес',apartment:'25',years:'4',comment:'Позвонить перед приездом'}};
 }
 
+test('календарь сохраняет одного мастера без запросов сотрудников и без изменения чужих данных',async t=>{
+ const f=await setup(t);let calls=[];
+ const crm=createCrm(async(path,options)=>{calls.push(path);if(path.startsWith('/users'))throw new Error('Список сотрудников недоступен');return f.call(path,options);});
+ const service=createPlanningService({crm,store:f.store});
+ await f.store.transaction(async(s,p)=>{s.masters.push({...structuredClone(s.masters[0]),id:'other'});await p(s);});
+ const before=await f.store.read(),edit=async payload=>service.updateCalendar('m1',{revision:(await f.store.read()).revision,...payload},context);
+ await edit({kind:'routes',dates:['2026-12-03','2026-12-04'],routes:['82']});
+ assert.ok(calls.length>0);assert.ok(!calls.some(path=>path.startsWith('/users')));calls=[];
+ await edit({kind:'hours',dates:['2026-12-04'],shift:null});
+ await edit({kind:'pattern',rule:{mode:'2/2',startDate:'2026-12-01',start:'08:00',end:'17:00'}});
+ assert.deepEqual(calls,[]);
+ const after=await f.store.read();assert.deepEqual(after.bookings,before.bookings);assert.deepEqual(after.operations,before.operations);assert.deepEqual(after.masters[1],before.masters[1]);
+ assert.deepEqual(after.masters[0].routeOverrides['2026-12-03'],['82']);assert.equal(after.masters[0].exceptions['2026-12-04'],null);assert.equal(after.masters[0].scheduleRules[0].mode,'2/2');
+ await assert.rejects(service.updateCalendar('m1',{revision:before.revision,kind:'hours',dates:['2026-12-03'],shift:null},context),{code:'STATE_CHANGED'});
+ for(const payload of [{kind:'routes',dates:['bad'],routes:['81']},{kind:'hours',dates:[],shift:null},{kind:'hours',dates:['2026-12-03'],shift:{start:'18:00',end:'09:00'}},{kind:'routes',dates:['2026-12-03'],routes:['999']}])await assert.rejects(edit(payload));
+ await assert.rejects(service.updateCalendar('m1',{kind:'hours',dates:['2026-12-03'],shift:null},{...context,id:'999',isAdmin:false}),{code:'APP_ADMIN_REQUIRED'});
+ assert.equal(f.writes.length,0);
+});
+
+test('назначение скрывает кандидатов, снятие пересчитывает их; маршрут даты нельзя обойти',async t=>{
+ const f=await setup(t),saved=await f.service.save(await input(f),context);
+ const assign=async masterId=>f.service.assignMaster(saved.booking.id,{masterId,revision:(await f.store.read()).revision},context);
+ assert.deepEqual((await assign('m1')).booking.candidateIds,[]);
+ assert.deepEqual((await f.service.calendar('2026-11-25',null,context)).bookings[0].candidateIds,[]);
+ assert.deepEqual((await f.service.deal('101',context)).booking.settingsMasterIds,[]);
+ assert.deepEqual((await assign('')).booking.candidateIds,['m1']);
+ await f.service.updateCalendar('m1',{revision:(await f.store.read()).revision,kind:'routes',dates:['2026-11-25'],routes:['82']},context);
+ await assert.rejects(assign('m1'),{code:'MASTER_UNAVAILABLE'});
+});
+
+test('из формы сохраняется выбранный рабочий мастер вне обычных направлений и воронок',async t=>{
+ const f=await setup(t);await f.store.transaction(async(s,p)=>{s.masters[0].directions=['82'];s.masters[0].funnels=[];await p(s);});
+ const saved=await f.service.save({...await input(f),assignedMasterId:'m1'},context);
+ assert.deepEqual(saved.booking.masterIds,['m1']);assert.equal(saved.booking.manualAssignment,true);
+ const audit=(await f.store.read()).audit.at(-1);assert.equal(audit.userId,context.id);assert.equal(audit.userName,context.name);assert.deepEqual(audit.masterIds,['m1']);
+});
+
+test('строка из заполненной даты CRM не означает создания или назначения мастера приложением',async t=>{
+ const f=await setup(t);f.deals.get('101')[f.dealKeys.date]='2026-11-25';f.contacts.get('201')[f.contactKeys.address]='';
+ const before=await f.store.read(),page=await f.service.calendar('2026-11-25',null,context),row=page.bookings[0];
+ assert.equal(row.id,'crm-101');assert.equal(row.position,'09:00');assert.equal(row.address,'');assert.deepEqual(row.masterIds,[]);assert.deepEqual(row.candidateIds,[]);
+ const after=await f.store.read();assert.deepEqual(after.bookings,before.bookings);assert.deepEqual(after.audit,before.audit);assert.equal(f.writes.length,0);
+});
+
+test('API календаря проверяет права и CSRF, фоновое сохранение не обращается к сотрудникам',async t=>{
+ const f=await setup(t);let user=context;
+ const server=createServer(createApp({mode:'bitrix',portal:context.portal,dataDir:f.directory,appUrl:'https://test.invalid'},{call:f.call,store:f.store,authenticate:async()=>user}));
+ await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));t.after(()=>new Promise(resolve=>{server.close(resolve);server.closeAllConnections();}));
+ const base=`http://127.0.0.1:${server.address().port}`,path='/api/masters/m1/calendar',headers={'x-vibe-authorization':context.authorization,'Content-Type':'application/json','x-requested-with':'yuktari-planner',Origin:'https://test.invalid'},payload={revision:(await f.store.read()).revision,kind:'hours',dates:['2026-12-03'],shift:null};
+ const post=extra=>fetch(base+path,{method:'POST',headers:{...headers,...extra},body:JSON.stringify(payload)});
+ assert.equal((await post({Origin:'https://other.invalid'})).status,403);
+ user={...context,id:'999',isAdmin:false};assert.equal((await post({})).status,403);user=context;
+ const start=await post({'X-Planner-Async':'1'});assert.equal(start.status,202);const job=await start.json();let response;
+ for(let i=0;i<40;i++){response=await fetch(base+'/api/read-jobs/'+job.jobId,{headers});if(response.status!==202)break;await new Promise(resolve=>setTimeout(resolve,10));}
+ assert.equal(response.status,200);assert.equal((await response.json()).data.master.exceptions['2026-12-03'],null);
+});
+
 test('2/7: сервер не пишет CRM без адреса, длительности или подходящих мастеров',async t=>{
  const f=await setup(t);
  for(const changes of [{address:''},{duration:0},{duration:45},{route:'82'}]){

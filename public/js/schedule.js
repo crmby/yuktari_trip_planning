@@ -1,6 +1,6 @@
-import {shiftFor,validDate,minutes,addDays,routesOnDate} from './planner.js';
+import {shiftFor,validDate,minutes,addDays} from './planner.js';
 
-export function setupSchedule({state,canManage,commit,routeOptions,notify,escape,dateLabel}){
+export function setupSchedule({state,canManage,saveCalendar,routeOptions,notify,escape,dateLabel}){
  const $=s=>document.querySelector(s);
  let month=$('#sheet-date').value.slice(0,7),selected=new Set(),anchor='',dragging=false,base=new Set();
  const master=()=>state().masters.find(m=>!m.deletedAt && m.id===$('#schedule-master').value) || state().masters.find(m=>!m.deletedAt);
@@ -14,8 +14,8 @@ export function setupSchedule({state,canManage,commit,routeOptions,notify,escape
   if(!m){$('#month-grid').innerHTML='<p>Сначала добавьте мастера.</p>';selection();return;}
   const offset=(new Date(month+'-01T12:00:00Z').getUTCDay()+6)%7,days=new Date(Number(month.slice(0,4)),Number(month.slice(5)),0).getDate();
   $('#month-grid').innerHTML='<span></span>'.repeat(offset)+Array.from({length:days},(_,i)=>{
-   const date=month+'-'+String(i+1).padStart(2,'0'),shift=shiftFor(m,date),routes=routesOnDate(m,date).map(id=>routeOptions().find(r=>r.id===id)?.label || id);
-   return '<button type="button" class="month-day '+(shift?'':'off')+'" data-date="'+date+'" aria-label="'+escape(dateLabel(date)+', '+(shift?shift.start+'–'+shift.end:'выходной'))+'"><strong>'+(i+1)+'</strong><span>'+(shift?shift.start+'–'+shift.end:'☕ Выходной')+'</span><span class="day-route-label">'+escape(routes.join(', ') || 'Нет маршрутов')+'</span></button>';
+   const date=month+'-'+String(i+1).padStart(2,'0'),shift=shiftFor(m,date),routes=(m.routeOverrides?.[date] || []).map(id=>routeOptions().find(r=>r.id===id)?.label || id);
+   return '<button type="button" class="month-day '+(shift?'':'off')+'" data-date="'+date+'" aria-label="'+escape(dateLabel(date)+', '+(shift?shift.start+'–'+shift.end:'выходной'))+'"><strong>'+(i+1)+'</strong><span>'+(shift?'🚗 '+shift.start+'–'+shift.end:'☕ Выходной')+'</span>'+(routes.length?'<span class="day-route-label">'+escape(routes.join(', '))+'</span>':'')+'</button>';
   }).join('');selection();
  }
  function render(){
@@ -43,13 +43,13 @@ export function setupSchedule({state,canManage,commit,routeOptions,notify,escape
   event.preventDefault();const m=master();if(!m || !canManage())return;
   const data=Object.fromEntries(new FormData(event.currentTarget));
   if(!validDate(data.startDate) || !Number.isFinite(minutes(data.start)) || !(minutes(data.end)>minutes(data.start))){notify('Проверьте дату активации и рабочее время.',true);return;}
-  await commit(next=>{const employee=next.masters.find(row=>row.id===m.id);employee.scheduleRules=[...(employee.scheduleRules || []).filter(r=>r.startDate<data.startDate),data].sort((a,b)=>a.startDate.localeCompare(b.startDate));},'График сохранен. Режим '+data.mode+' установлен с '+dateLabel(data.startDate));
+  await saveCalendar(m.id,{kind:'pattern',rule:data},next=>{const employee=next.masters.find(row=>row.id===m.id);employee.scheduleRules=[...(employee.scheduleRules || []).filter(r=>r.startDate<data.startDate),data].sort((a,b)=>a.startDate.localeCompare(b.startDate));},'График сохранен. Режим '+data.mode+' установлен с '+dateLabel(data.startDate));
  });
  function open(id){if(!selected.size || !master() || !canManage())return;document.querySelectorAll('#'+id+' .selected-days-label').forEach(el=>el.textContent=[...selected].sort().map(dateLabel).join(', '));$('#'+id).showModal();}
  $('#edit-day-hours').addEventListener('click',()=>{const shift=shiftFor(master(),[...selected].sort()[0]);$('#day-hours-form').elements.start.value=shift?.start || '09:00';$('#day-hours-form').elements.end.value=shift?.end || '18:00';open('day-hours-dialog');});
  async function saveHours(shift){
   const id=master()?.id,dates=[...selected];if(!id || !dates.length || !canManage())return;
-  if(await commit(next=>{const m=next.masters.find(m=>m.id===id);m.exceptions ||= {};for(const date of dates)m.exceptions[date]=shift;},'График сохранен для выбранных дней.'))$('#day-hours-dialog').close();
+  if(await saveCalendar(id,{kind:'hours',dates,shift},next=>{const m=next.masters.find(m=>m.id===id);m.exceptions ||= {};for(const date of dates)m.exceptions[date]=shift;},'График сохранен для выбранных дней.'))$('#day-hours-dialog').close();
  }
  $('#day-hours-form').addEventListener('submit',async event=>{event.preventDefault();const data=Object.fromEntries(new FormData(event.currentTarget));if(!(minutes(data.end)>minutes(data.start))){notify('Окончание работы должно быть позже начала.',true);return;}await saveHours(data);});
  $('#set-days-off').addEventListener('click',()=>saveHours(null));
@@ -60,7 +60,7 @@ export function setupSchedule({state,canManage,commit,routeOptions,notify,escape
  });
  $('#day-routes-form').addEventListener('submit',async event=>{
   event.preventDefault();const id=master()?.id,dates=[...selected],routes=new FormData(event.currentTarget).getAll('routes');if(!id || !dates.length || !canManage())return;
-  if(await commit(next=>{const m=next.masters.find(m=>m.id===id);m.routeOverrides ||= {};for(const date of dates)m.routeOverrides[date]=[...routes];},'Маршруты сохранены для выбранных дней.'))$('#day-routes-dialog').close();
+  if(await saveCalendar(id,{kind:'routes',dates,routes},next=>{const m=next.masters.find(m=>m.id===id);m.routeOverrides ||= {};for(const date of dates)m.routeOverrides[date]=[...routes];},'Маршруты сохранены для выбранных дней.'))$('#day-routes-dialog').close();
  });
  return {render,setDate(date){month=date.slice(0,7);selected.clear();},refresh:renderMonth};
 }

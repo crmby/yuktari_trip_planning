@@ -39,6 +39,7 @@ function visibleRecord(deal,saved){
 }
 function recalculateCandidates(booking,deal,state){
   if(!booking || booking.status==='cancelled')return booking;
+  if(masterIds(booking).length)return {...booking,candidateIds:[],dayRouteMasterIds:[],settingsMasterIds:[]};
   const start=minutes(booking.actualStart),result=findSlot({...booking,windowStart:booking.actualStart,windowEnd:time(start+Number(booking.duration))},{...state,deals:[deal],routeOptions:state.routeOptions},booking.id);
   return {...booking,candidateIds:result.masterIds || [],dayRouteMasterIds:result.dayRouteMasterIds || [],settingsMasterIds:result.settingsMasterIds || []};
 }
@@ -127,9 +128,9 @@ export function createPlanningService({ crm, store, managerIds = [], appUrl }) {
       if (cancelling) draft = cleanDraft({ ...current, dealId: current.id });
       const planning = { ...state, mode: 'bitrix', deals: [current], routeOptions: meta.routes };
       const error = validateDraft(draft, planning); if (!cancelling && error) throw new AppError(400, 'INVALID_BOOKING', error);
-      const slot = cancelling ? { masterId: old?.masterId || '',masterIds:old ? masterIds(old):[], actualStart: old?.actualStart || current.windowStart || '09:00' } : findSlot(draft, planning, old?.id);
-      if (slot.error) throw new AppError(409, 'NO_CAPACITY', slot.error);
       const selected=input.assignedMasterId===undefined ? masterIds(old || {}) : input.assignedMasterId ? [String(input.assignedMasterId)] : [];
+      const slot = cancelling ? { masterId: old?.masterId || '',masterIds:old ? masterIds(old):[], actualStart: old?.actualStart || current.windowStart || '09:00' } : findSlot(draft, planning, old?.id,selected);
+      if (slot.error) throw new AppError(409, 'NO_CAPACITY', slot.error);
       const assigned=cancelling?masterIds(old || {}):selected;
       if(!cancelling)for(const id of assigned){const issue=assignmentError(id,{...draft,actualStart:slot.actualStart},planning,old?.id);if(issue)throw new AppError(409,'MASTER_UNAVAILABLE',issue);}
       const booking = { ...draft, ...slot,manualAssignment:!cancelling && (input.assignedMasterId!==undefined ? Boolean(input.assignedMasterId) : old?.manualAssignment===true),candidateIds:cancelling?old?.candidateIds || []:slot.masterIds,masterIds:assigned,masterId:assigned[0] || '', id: old?.id || randomUUID(), syncState: 'pending', updatedBy: context.id };
@@ -146,7 +147,7 @@ export function createPlanningService({ crm, store, managerIds = [], appUrl }) {
         const actual = await crm.getDeal(draft.dealId, context);
         if (actual.contactId !== current.contactId || !matches(actual, writeDraft)) throw new AppError(502, 'CRM_READBACK_MISMATCH', 'CRM не подтвердила все сохранённые значения. Проверьте результат в сделке и контакте.');
         booking.syncState = 'synced'; if (cancelling) booking.status = 'cancelled'; operation.status = 'done';
-        state.audit.push({ at: new Date().toISOString(), userId: context.id, action: 'booking.saved', dealId: draft.dealId, operationId });
+        state.audit.push({ at: new Date().toISOString(), userId: context.id,userName:context.name || '', action: cancelling?'booking.cancelled':'booking.saved', dealId: draft.dealId, masterIds:assigned, operationId });
         await persist(state); return { deal: actual, booking: recordFromDeal(actual, booking), revision: state.revision };
       } catch (error) {
         operation.status = 'uncertain'; await persist(state);
@@ -189,7 +190,7 @@ export function createPlanningService({ crm, store, managerIds = [], appUrl }) {
         for (const [date, shift] of Object.entries(inputMaster.exceptions || {})) {
           if (!validDate(date) || !validateShift(shift)) throw new AppError(400, 'INVALID_SHIFT', 'Проверьте исключения в графике мастера.'); exceptions[date] = shift ? { start: shift.start, end: shift.end } : null;
         }
-        if (Object.keys(exceptions).length > 730) throw new AppError(400, 'TOO_MANY_EXCEPTIONS', 'Слишком много исключений графика.');
+        if (Object.keys(exceptions).length > 3660) throw new AppError(400, 'TOO_MANY_EXCEPTIONS', 'Слишком много исключений графика.');
         const migrated=migrateMaster(inputMaster,state.legacyGroups || []);
         const directions = migrated.directions || [],funnels=migrated.funnels || [];
         if (!Array.isArray(directions) || directions.some(id => !meta.routes.some(r => r.id === id))) throw new AppError(400, 'INVALID_DIRECTIONS', 'Выберите направления из справочника маршрутов.');
@@ -206,6 +207,44 @@ export function createPlanningService({ crm, store, managerIds = [], appUrl }) {
       state.masters = masters; state.groups = [];
       state.audit.push({ at: new Date().toISOString(), userId: context.id, action: 'settings.saved' }); await persist(state);
       return { masters, groups:[], revision: state.revision };
+    });
+  }
+  async function updateCalendar(id,input,context){
+    requireAdmin(await permissions(context));
+    if(!['pattern','hours','routes'].includes(input.kind))throw new AppError(400,'INVALID_CALENDAR_EDIT','Выберите изменение календаря.');
+    const dates=[...new Set(Array.isArray(input.dates)?input.dates:[])];
+    if(input.kind!=='pattern' && (!dates.length || dates.length>3660 || dates.some(date=>!validDate(date))))throw new AppError(400,'INVALID_CALENDAR_EDIT','Выберите корректные даты.');
+    const validShift=shift=>shift && Number.isFinite(minutes(shift.start)) && Number.isFinite(minutes(shift.end)) && minutes(shift.end)>minutes(shift.start);
+    let rule,shift,routes;
+    if(input.kind==='pattern'){
+      rule=input.rule;
+      if(!rule || !validDate(rule.startDate) || !['5/2','2/2'].includes(rule.mode) || !validShift(rule))throw new AppError(400,'INVALID_SCHEDULE','Проверьте режим, дату активации и рабочее время.');
+      rule={startDate:rule.startDate,mode:rule.mode,start:rule.start,end:rule.end};
+    }else if(input.kind==='hours'){
+      if(input.shift!==null && !validShift(input.shift))throw new AppError(400,'INVALID_SHIFT','Проверьте рабочее время.');
+      shift=input.shift===null?null:{start:input.shift.start,end:input.shift.end};
+    }else{
+      const meta=await crm.metadata(context);routes=input.routes;
+      if(!Array.isArray(routes) || routes.some(id=>!meta.routes.some(route=>route.id===id)))throw new AppError(400,'INVALID_DAY_ROUTES','Выберите маршруты из справочника.');
+      routes=[...new Set(routes)];
+    }
+    return store.transaction(async(state,persist)=>{
+      requireAdmin(accessFor(context,state));
+      if(input.revision!==state.revision)throw new AppError(409,'STATE_CHANGED','Настройки изменились. Подгрузите данные и повторите изменение.');
+      const master=state.masters.find(m=>m.id===id && !m.deletedAt);
+      if(!master)throw new AppError(404,'MASTER_NOT_FOUND','Мастер не найден.');
+      if(input.kind==='pattern'){
+        const rules=[...(master.scheduleRules || []).filter(r=>r.startDate<rule.startDate),rule];
+        if(rules.length>100)throw new AppError(400,'INVALID_SCHEDULE','Слишком много правил графика.');master.scheduleRules=rules;
+      }else if(input.kind==='hours'){
+        const overrides={...master.exceptions};for(const date of dates)overrides[date]=shift;
+        if(Object.keys(overrides).length>3660)throw new AppError(400,'INVALID_CALENDAR_EDIT','Слишком много изменённых дат.');master.exceptions=overrides;
+      }else{
+        const overrides={...master.routeOverrides};for(const date of dates)overrides[date]=routes;
+        if(Object.keys(overrides).length>3660)throw new AppError(400,'INVALID_CALENDAR_EDIT','Слишком много изменённых дат.');master.routeOverrides=overrides;
+      }
+      state.audit.push({at:new Date().toISOString(),userId:context.id,action:'calendar.'+input.kind,masterId:id});await persist(state);
+      return {master,revision:state.revision};
     });
   }
   async function assignMaster(id,input,context){
@@ -225,7 +264,7 @@ export function createPlanningService({ crm, store, managerIds = [], appUrl }) {
       if(masterId){const issue=assignmentError(masterId,booking,state);if(issue)throw new AppError(409,'MASTER_UNAVAILABLE',issue);}
       booking.masterIds=masterId?[masterId]:[];booking.masterId=masterId;booking.manualAssignment=Boolean(masterId);
       Object.assign(booking,recalculateCandidates(booking,current,{...state,routeOptions:meta.routes}));
-      state.audit.push({at:new Date().toISOString(),userId:context.id,action:'booking.assigned',dealId:booking.dealId,masterId});await persist(state);
+      state.audit.push({at:new Date().toISOString(),userId:context.id,userName:context.name || '',action:'booking.assigned',dealId:booking.dealId,masterId});await persist(state);
       return {booking,revision:state.revision};
     });
   }
@@ -296,5 +335,5 @@ export function createPlanningService({ crm, store, managerIds = [], appUrl }) {
     if(current.contactId!==operation.contactId)throw new AppError(409,'CRM_CHANGED','Контакт сделки изменён. Загрузите актуальные данные.');
     return { draft:operation.draft, cancel:operation.cancel };
   }
-  return { permissions, authorize,accessList,saveAccess,deleteMaster,assignMaster,cancelBooking, bootstrap, deal, calendar, save, reconcile, pending, settings, placement, canManage };
+  return { permissions, authorize,accessList,saveAccess,updateCalendar,deleteMaster,assignMaster,cancelBooking, bootstrap, deal, calendar, save, reconcile, pending, settings, placement, canManage };
 }

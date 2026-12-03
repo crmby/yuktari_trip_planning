@@ -1,5 +1,5 @@
 import {setupSchedule} from './schedule.js';
-import { FUNNELS, ROUTES, STATUSES, DEMO_DATE, minutes, time, validDate, shiftFor, conflicts, findSlot, createDemoState, migrateDemoState, masterIds, routesFor,assignmentError,assignmentStatus } from './planner.js';
+import { FUNNELS, ROUTES, STATUSES, DEMO_DATE, minutes, time, validDate, shiftFor, conflicts, findSlot, createDemoState, migrateDemoState, masterIds, routesFor,assignmentError,assignmentStatus,assignmentOptions } from './planner.js';
 
 import { api, runtime } from './bridge.js';
 import { createPicker } from './picker.js';
@@ -21,6 +21,8 @@ const field = name => form.elements.namedItem(name);
 const routeOptions = () => live ? state.routeOptions || [] : ROUTES.map(id => ({id,label:id}));
 const routeLabel = id => routeOptions().find(r => r.id === id)?.label || id || '—';
 let pendingSync = null, dealResults = [], employeeResults = [], calendarCursor = null, calendarLoading = false;
+let formReassigning=false;
+const cancellingBookings=new Set();
 
 
 function notify(message, error = false) {
@@ -103,6 +105,7 @@ function filteredBookings() {
   const date = $('#sheet-date').value, route = $('#route-filter').value;
   const search = $('#search-filter').value.trim().toLocaleLowerCase('ru');
   return state.bookings.filter(b => {
+    if(cancellingBookings.has(b.id))return false;
     const deal = state.deals.find(d => d.id === b.dealId);
     return deal && b.date === date && (!route || b.route === route)
       && ($('#funnel-filter').value === '' || String(deal.funnel) === $('#funnel-filter').value)
@@ -116,8 +119,9 @@ function filteredBookings() {
 }
 function masterNames(ids){return ids.map(id=>state.masters.find(m=>m.id===id)?.name || 'Сотрудник удален').join(', ');}
 function candidateSummary(b){
-  if(b.dayRouteMasterIds?.length)return '<div class="candidate-list"><strong>Мастера по маршрутам на этот день</strong><span>'+escape(masterNames(b.dayRouteMasterIds))+'</span><strong>Подходящие мастера по графику и маршрутам из настроек</strong><span>'+escape(masterNames(b.settingsMasterIds || []) || 'Нет')+'</span></div>';
-  return '<div class="candidate-list"><strong>Подходящие мастера</strong><span>'+escape(masterNames(b.candidateIds || []) || 'Нет подходящих мастеров')+'</span></div>';
+  if(masterIds(b).length)return '';
+  if(b.dayRouteMasterIds?.length)return '<div class="candidate-list"><strong class="candidate-heading day-candidates">Мастера по маршрутам на этот день</strong><span>'+escape(masterNames(b.dayRouteMasterIds))+'</span><strong class="candidate-heading settings-candidates">Подходящие мастера по графику и маршрутам</strong><span>'+escape(masterNames(b.settingsMasterIds || []) || 'Нет')+'</span></div>';
+  return '<div class="candidate-list"><strong class="candidate-heading settings-candidates">Подходящие мастера по графику и маршрутам</strong><span>'+escape(masterNames(b.candidateIds || []) || 'Нет подходящих мастеров')+'</span></div>';
 }
 function bookingRow(b, index) {
   const deal = state.deals.find(d => d.id === b.dealId);
@@ -133,7 +137,7 @@ function bookingRow(b, index) {
     <td>${deal.products.map(p => `<div class="cell-product">${escape(p.name)}<span class="cell-detail">${escape(p.quantity ?? 1)} × ${money(p.price, p.currency)}</span></div>`).join('')}<span class="cell-detail">Работа: ${b.duration} мин.</span></td>
     <td><span class="cell-window">${escape(b.windowStart)}–${escape(b.windowEnd)}</span><div class="cell-comment">${escape(b.comment || 'Без дополнительных пожеланий')}</div><span class="cell-detail">${assignmentStatus(b)==='assigned'?'Резерв мастера':'Время выезда'}: ${escape(b.actualStart)}–${time(minutes(b.actualStart) + b.duration)}</span></td>
     <td><span class="cell-title">${escape(master?.name || 'Не назначен')}</span><span class="assignment-status ${assignmentStatus(b)}"><span class="status-dot" aria-hidden="true"></span>${assignmentStatus(b)==='assigned'?'Мастер назначен':'Ожидает назначения'}</span>${candidateSummary(b)}${errors.map(error => `<span class="conflict-text">${escape(error)}</span>`).join('')}</td>
-    <td><div class="row-actions">${b.status!=='cancelled'?`<button class="button small" type="button" data-assign="${escape(b.id)}">Назначить мастера</button><button class="button small danger" type="button" data-cancel="${escape(b.id)}">Отменить выезд</button>`:'Отменён'}</div></td></tr>`;
+    <td><div class="row-actions">${b.status!=='cancelled'?`<button class="button small" type="button" data-assign="${escape(b.id)}">${masterIds(b).length?'Переназначить мастера':'Назначить мастера'}</button><button class="button small danger" type="button" data-cancel="${escape(b.id)}">Отменить выезд</button>`:'Отменён'}</div></td></tr>`;
 }
 function renderSheet() {
   const date = $('#sheet-date').value, route = $('#route-filter').value;
@@ -176,60 +180,69 @@ function renderDealInfo() {
   $('#deal-info').innerHTML = deal ? `<p><strong>${escape(deal.client)}</strong> · ${escape(deal.phone || '')}</p><p class="muted">${escape(funnelLabel(deal))}</p><ul class="product-list">${deal.products.map(p => `<li><span>${escape(p.name)} × ${escape(p.quantity ?? 1)}</span><span>${money(p.price, p.currency)}</span></li>`).join('')}</ul>` : '';
 }
 function updateAvailability() {
+  const selected=$('#booking-assignee').value;
   const result = findSlot(draftFromForm(), state, editingBooking);
-  const choices=$('#booking-any-master').checked ? state.masters.filter(m=>!m.deletedAt) : state.masters.filter(m=>(result.masterIds || []).includes(m.id));
+  const draft=draftFromForm(),choices=assignmentOptions({...draft,actualStart:result.actualStart || draft.windowStart},state,editingBooking);
+  const existing=state.bookings.find(b=>b.id===editingBooking),assigned=masterIds(existing || {}),showAssigned=assigned.length>0 && !formReassigning;
+  if(showAssigned)for(const id of assigned){const master=state.masters.find(m=>m.id===id);if(!choices.some(m=>m.id===id))choices.push(master || {id,name:'Сотрудник удален'});}
   options($('#booking-assignee'),choices.map(m=>({value:m.id,label:m.name})),'Ожидает назначения');
+  if(choices.some(m=>m.id===selected))$('#booking-assignee').value=selected;
+  $('#booking-assignee').closest('label').hidden=showAssigned;
+  $('#booking-reassign').hidden=!showAssigned;
   $('#save-booking').disabled = Boolean(pendingSync && pendingSync.dealId===field('dealId').value) || Boolean(runtimeInfo.error) || Boolean(runtimeInfo.loading);
-  $('#availability-result').innerHTML = pendingSync?.dealId===field('dealId').value
+  $('#availability-result').innerHTML = showAssigned ? '<p>Назначенный мастер: <strong>'+escape(masterNames(assigned))+'</strong></p>' : pendingSync?.dealId===field('dealId').value
     ? '<p class="availability-detail">Проверяем подтверждение сохранения…</p>' : result.error
     ? `<p class="availability-detail">${escape(pendingSync?.dealId===field('dealId').value ? 'Проверяем подтверждение сохранения…' : result.error)}</p>`
-    : candidateSummary({...result,candidateIds:result.masterIds})+`<p class="availability-detail">Время выезда<strong>${result.actualStart}–${time(minutes(result.actualStart) + Number(field('duration').value))}</strong></p>`;
+    : candidateSummary({...result,masterIds:[],masterId:'',candidateIds:result.masterIds})+`<p class="availability-detail">Время выезда<strong>${result.actualStart}–${time(minutes(result.actualStart) + Number(field('duration').value))}</strong></p>`;
 }
-$('#booking-any-master').addEventListener('change',updateAvailability);
+$('#booking-reassign').addEventListener('click',()=>{formReassigning=true;updateAvailability();});
+
 let assigningBooking=null;
 function assignmentChoices(){
  const b=state.bookings.find(b=>b.id===assigningBooking);if(!b)return;
- const candidates=$('#assign-any').checked?state.masters.filter(m=>!m.deletedAt):state.masters.filter(m=>(b.candidateIds || []).includes(m.id));
+ const candidates=assignmentOptions(b,state);
  options($('#assign-master'),candidates.map(m=>({value:m.id,label:m.name})),'Ожидает назначения — снять мастера');
 }
 async function openAssignment(id){
  try{
   if(live)await loadLiveCalendar();
   const b=state.bookings.find(b=>b.id===id);if(!b)return;
-  assigningBooking=id;$('#assign-any').checked=false;assignmentChoices();
-  const assigned=masterIds(b)[0];if(assigned){$('#assign-any').checked=true;assignmentChoices();$('#assign-master').value=assigned;}
+  assigningBooking=id;assignmentChoices();
+  const assigned=masterIds(b)[0];if(assigned && [...$('#assign-master').options].some(o=>o.value===assigned))$('#assign-master').value=assigned;
   $('#assign-dialog').showModal();
  }catch(error){notify(error.message,true);}
 }
-$('#assign-any').addEventListener('change',assignmentChoices);
+
 $('#assign-form').addEventListener('submit',async event=>{
  event.preventDefault();const b=state.bookings.find(b=>b.id===assigningBooking),masterId=$('#assign-master').value;if(!b)return;
  try{
   if(masterId){const issue=assignmentError(masterId,b,state);if(issue)throw new Error(issue);}
   if(live){const result=await api('/bookings/'+encodeURIComponent(b.id)+'/assign',{masterId,revision:state.revision});state.bookings=state.bookings.map(b=>b.id===result.booking.id?result.booking:b);state.revision=result.revision;}
-  else if(!await commit(next=>{const booking=next.bookings.find(row=>row.id===b.id);booking.masterIds=masterId?[masterId]:[];booking.masterId=masterId;},masterId?'Мастер назначен.':'Назначение снято.'))return;
+  else if(!await commit(next=>{const booking=next.bookings.find(row=>row.id===b.id);booking.masterIds=masterId?[masterId]:[];booking.masterId=masterId;booking.manualAssignment=Boolean(masterId);const result=masterId?{}:findSlot({...booking,windowStart:booking.actualStart,windowEnd:time(minutes(booking.actualStart)+booking.duration)},next,booking.id);booking.candidateIds=result.masterIds || [];booking.dayRouteMasterIds=result.dayRouteMasterIds || [];booking.settingsMasterIds=result.settingsMasterIds || [];},masterId?'Мастер назначен.':'Назначение снято.'))return;
   $('#assign-dialog').close();renderAll();notify(masterId?'Мастер назначен.':'Назначение снято. Ожидает назначения.');if(live)await loadLiveCalendar();
  }catch(error){notify(error.message,true);}
 });
 async function cancelFromSheet(id){
  const booking=state.bookings.find(b=>b.id===id);if(!booking)return;
  askConfirm('Точно отменить выезд? Дата и окно приезда в сделке будут очищены, назначенный мастер освободится.',async()=>{
+  cancellingBookings.add(id);++calendarGeneration;calendarLoading=false;renderSheet();
   try{
-   if(live){const result=await api('/bookings/'+encodeURIComponent(id)+'/cancel',{operationId:crypto.randomUUID()});mergeDeal(result);renderAll();notify('Выезд отменён.');}
+   if(live){const result=await api('/bookings/'+encodeURIComponent(id)+'/cancel',{operationId:crypto.randomUUID()});mergeDeal(result);$('#show-cancelled').checked=false;renderAll();notify('Выезд отменён.');tripUpdates?.postMessage('changed');}
    else await commit(next=>{next.bookings.find(b=>b.id===id).status='cancelled';},'Выезд отменён.');
   }catch(error){notify(error.message,true);}
+  finally{cancellingBookings.delete(id);++calendarGeneration;calendarLoading=false;renderSheet();}
  });
 }
 function fillBooking(values) {
+  formReassigning=false;
   form.reset();
   for (const [name, value] of Object.entries(values)) {
     const control = field(name);
     if (control) { if (control.type === 'checkbox') control.checked = Boolean(value); else control.value = value; }
   }
   if(live && values.dealId){const d=state.deals.find(d=>d.id===values.dealId);$('#deal-search').value=d ? '№'+d.id+' · '+(d.title||d.client) : '';}
-  $('#booking-any-master').checked=false;
   renderDealInfo(); updateAvailability();
-  if(values.assignedMasterId){$('#booking-any-master').checked=true;updateAvailability();$('#booking-assignee').value=values.assignedMasterId;}
+  if(values.assignedMasterId)$('#booking-assignee').value=values.assignedMasterId;
 }
 function resetBooking(position = '09:00', preferredDeal) {
   editingBooking = null;
@@ -379,8 +392,9 @@ form.addEventListener('submit', async event => {
   event.preventDefault(); const draft = draftFromForm();
   if (await commit(next => {
     if (next.bookings.some(b => b.dealId === draft.dealId && b.status !== 'cancelled' && b.id !== editingBooking)) throw new Error('В этой сделке уже есть активный выезд. Откройте его для переноса.');
-    const slot = findSlot(draft, next, editingBooking); if (slot.error) throw new Error(slot.error);
-    const chosen=$('#booking-assignee').value;if(chosen){const issue=assignmentError(chosen,{...draft,actualStart:slot.actualStart},next,editingBooking);if(issue)throw new Error(issue);}
+    const chosen=$('#booking-assignee').value;
+    const slot = findSlot(draft, next, editingBooking,chosen?[chosen]:[]); if (slot.error) throw new Error(slot.error);
+    if(chosen){const issue=assignmentError(chosen,{...draft,actualStart:slot.actualStart},next,editingBooking);if(issue)throw new Error(issue);}
     const booking = { ...draft, ...slot,manualAssignment:Boolean(chosen),candidateIds:slot.masterIds,masterIds:chosen?[chosen]:[],masterId:chosen, id: editingBooking || crypto.randomUUID() };
     const index = next.bookings.findIndex(b => b.id === editingBooking);
     if (index >= 0) next.bookings[index] = booking; else next.bookings.push(booking);
@@ -457,7 +471,7 @@ async function loadLiveDeal(id) {
 }
 let calendarGeneration = 0;
 async function loadLiveCalendar(more = false) {
-  if (!live || !canView('sheet') || runtimeInfo.loading || runtimeInfo.error) return;
+  if (!live || !canView('sheet') || runtimeInfo.loading || runtimeInfo.error || cancellingBookings.size) return;
   if (more && calendarLoading) return;
   const generation = ++calendarGeneration, date = $('#sheet-date').value;
   if (!validDate(date)) return;
@@ -480,6 +494,14 @@ async function loadLiveCalendar(more = false) {
     $('#calendar-more').hidden = !calendarCursor;
   } catch (error) { if (generation === calendarGeneration) notify(error.message, true); }
   finally { if (generation === calendarGeneration) { calendarLoading = false; $('#refresh-calendar').disabled = false; } }
+}
+async function saveCalendar(id,payload,change,message){
+  if(!live)return commit(change,message);
+  try{
+    const result=await api('/masters/'+encodeURIComponent(id)+'/calendar',{...payload,revision:state.revision});
+    state.masters=state.masters.map(master=>master.id===result.master.id?result.master:master);state.revision=result.revision;
+    renderAll();notify(message);return true;
+  }catch(error){notify(error.message,true);return false;}
 }
 async function commitLive(change,message) {
   try {
@@ -638,7 +660,7 @@ $('#retry-connection').addEventListener('click', () => initializeRuntime());
 createPicker($('#deal-search'),$('#booking-deal'));
 createPicker($('#employee-search'),$('#master-employee'));
 createPicker($('#access-search'),$('#access-employee'));
-const scheduleUI=setupSchedule({state:()=>state,canManage:()=>!live || Boolean(runtimeInfo.canManage),commit,routeOptions,notify,escape,dateLabel});
+const scheduleUI=setupSchedule({saveCalendar,state:()=>state,canManage:()=>!live || Boolean(runtimeInfo.canManage),routeOptions,notify,escape,dateLabel});
 renderAll(); resetBooking();
 void initializeRuntime();
 setInterval(() => { if (live && currentView === 'sheet' && document.visibilityState==='visible' && !calendarLoading && !document.querySelector('dialog[open]')) loadLiveCalendar(); }, 15000);

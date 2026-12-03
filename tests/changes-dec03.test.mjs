@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {shiftFor,findSlot,assignmentError,assignmentStatus,createDemoState} from '../public/js/planner.js';
+import {shiftFor,findSlot,assignmentError,assignmentStatus,assignmentOptions,createDemoState} from '../public/js/planner.js';
 const draft=()=>({dealId:'90001',date:'2026-12-03',route:'Светлогорск',address:'Тестовый адрес',duration:30,windowStart:'09:00',windowEnd:'10:00',position:'09:00',years:'',lat:'',lon:''});
 test('2/7: без адреса, подходящих мастеров и длительности 30/60 запись запрещена',()=>{
  const s=createDemoState();s.bookings=[];const d=draft();
@@ -37,4 +37,17 @@ test('1: назначение неподходящего по направлен
  assert.equal(assignmentError('m3',b,s),null);
  s.masters[2].exceptions[b.date]=null;assert.match(assignmentError('m3',b,s),/не работает/);delete s.masters[2].exceptions[b.date];
  s.bookings=[{...b,id:'other',masterIds:['m3'],status:'planned'}];assert.match(assignmentError('m3',b,s),/занят/);
+});
+
+test('список назначения игнорирует воронки и обычные направления, но соблюдает маршрут даты, график и резерв',()=>{
+ const s=createDemoState();s.bookings=[];const b={...draft(),id:'booking',actualStart:'09:00'};
+ s.masters.forEach(m=>{m.funnels=[];m.directions=['Минск'];});
+ s.masters[0].routeOverrides={[b.date]:['Минск']};s.masters[1].exceptions[b.date]=null;
+ s.bookings=[{...b,id:'other',masterIds:['m3'],status:'planned'}];
+ assert.deepEqual(assignmentOptions(b,s).map(m=>m.id),['m4','m5']);
+ assert.match(assignmentError('m1',b,s),/другое направление/);
+ s.bookings[0].masterIds=[];assert.ok(assignmentOptions(b,s).some(m=>m.id==='m3'));
+ assert.ok(findSlot(b,s).error);
+ assert.deepEqual(findSlot(b,s,null,['m4']).masterIds,['m4']);
+ assert.ok(findSlot(b,s,null,['m1']).error);assert.ok(findSlot(b,s,null,['m2']).error);
 });

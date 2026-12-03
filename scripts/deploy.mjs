@@ -93,7 +93,7 @@ try {
       runtime: 'node20', install: 'cd /opt/app && npm ci --omit=dev',
       start: 'cd /opt/app && node src/server.js', port: '3000', cleanDeploy: 'true',
       displayName: 'Планирование выездов', description: 'Планирование выездов сотрудников Юктари',
-      changelog: process.env.DEPLOY_CHANGELOG || 'Добавлено ручное создание мастеров без сотрудника Битрикс24: ФИО, направления, воронки и график.',
+      changelog: process.env.DEPLOY_CHANGELOG || 'Новые статусы и выбор мастера: резерв только после назначения. Циклы 5/2 и 2/2, редактирование дней и маршрутов календаря, резервные мастера.',
       env: JSON.stringify(runtimeEnv), dataDirs: JSON.stringify([dataDir]),
     })) form.set(name, value);
     if (catalogChoice !== undefined) form.set('showInBitrix24',String(catalogChoice));

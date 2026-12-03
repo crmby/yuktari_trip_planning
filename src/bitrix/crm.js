@@ -190,7 +190,7 @@ export function createCrm(call, { routeIblockId = '', referenceStore } = {}) {
   function fieldValue(field, value, draft, property) {
     const type = field.type;
     if (value === '' && ['date', 'windowStart', 'windowEnd'].includes(property)) return field.nullable === true ? null : '';
-    if (property === 'route') return field.multiple ? [Number(value)] : Number(value);
+    if (property === 'route') return value==='' ? (field.multiple ? [] : field.nullable===true ? null : '') : field.multiple ? [Number(value)] : Number(value);
     if (property === 'date') return type === 'datetime' ? `${value}T00:00:00+03:00` : value;
     if (['windowStart', 'windowEnd'].includes(property)) return type === 'datetime' ? `${draft.date}T${value}:00+03:00` : value;
     if (['integer', 'double', 'number', 'float'].includes(type)) return value === '' ? null : Number(value);

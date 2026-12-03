@@ -7,6 +7,7 @@ const assets = new Map([
   ['/css/b24-tokens.css', ['css/b24-tokens.css', 'text/css; charset=utf-8']],
   ['/css/app.css', ['css/app.css', 'text/css; charset=utf-8']],
   ['/js/app.js', ['js/app.js', 'text/javascript; charset=utf-8']],
+  ['/js/schedule.js', ['js/schedule.js', 'text/javascript; charset=utf-8']],
   ['/js/planner.js', ['js/planner.js', 'text/javascript; charset=utf-8']],
   ['/js/bridge.js', ['js/bridge.js', 'text/javascript; charset=utf-8']],
   ['/js/picker.js', ['js/picker.js', 'text/javascript; charset=utf-8']],

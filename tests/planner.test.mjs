@@ -9,7 +9,7 @@ test('позиция строки независима от клиентског
   const state = createDemoState();
   state.bookings = [];
   const result = findSlot(draft(), state);
-  assert.deepEqual(result, { masterId: 'm1', masterIds:['m1'], actualStart: '14:00' });
+  assert.deepEqual(result, { masterId: 'm1', masterIds:['m1'],dayRouteMasterIds:[],settingsMasterIds:['m1'], actualStart: '14:00' });
   assert.deepEqual(findSlot(draft({ position: '09:00' }), state), result);
 });
 test('резерв учитывает длительность и 30 минут на дорогу между работами', () => {
@@ -38,7 +38,7 @@ test('выходной и сокращённая смена изменяют д�
   assert.ok(conflicts(booking, state).some(reason => reason.includes('недоступен')));
   assert.equal(state.bookings.length, 1);
 });
-test('автоматическое назначение соблюдает маршрут и тип клиента', () => {
+test('подбор кандидатов соблюдает направления и воронки', () => {
   const state = createDemoState(); state.bookings = [];
   assert.equal(findSlot(draft({ route: 'Минск', dealId: '90005' }), state).masterId, 'm3');
   assert.equal(findSlot(draft({ route: 'Минск', dealId: '90006' }), state).masterId, 'm4');
@@ -64,7 +64,7 @@ test('начальные данные всех четырёх воронок н�
   assert.equal(new Set(state.bookings.map(b => state.deals.find(d => d.id === b.dealId).funnel)).size, 4);
   for (const booking of state.bookings) assert.deepEqual(conflicts(booking, state), [], booking.id);
 });
-test('назначаются все подходящие мастера, резерв блокирует каждого, фильтры независимы от старых групп',()=>{
+test('подбор возвращает кандидатов, явные совместные назначения блокируют каждого, старые группы не влияют',()=>{
   const state=createDemoState();state.bookings=[];
   const first=state.masters[0];state.masters=[first,{...structuredClone(first),id:'m2'}, {...structuredClone(first),id:'m3',funnels:['999']},{...structuredClone(first),id:'off',exceptions:{'2026-11-25':null}}];
   const input=draft({windowEnd:'15:00'}),slot=findSlot(input,state);

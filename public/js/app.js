@@ -1,4 +1,5 @@
-import { FUNNELS, ROUTES, STATUSES, DEMO_DATE, minutes, time, validDate, shiftFor, conflicts, findSlot, createDemoState, migrateDemoState, masterIds, routesFor } from './planner.js';
+import {setupSchedule} from './schedule.js';
+import { FUNNELS, ROUTES, STATUSES, DEMO_DATE, minutes, time, validDate, shiftFor, conflicts, findSlot, createDemoState, migrateDemoState, masterIds, routesFor,assignmentError,assignmentStatus } from './planner.js';
 
 import { api, runtime } from './bridge.js';
 import { createPicker } from './picker.js';
@@ -14,7 +15,7 @@ const dateLabel = date => validDate(date) ? new Intl.DateTimeFormat('ru-BY', { d
 const STORAGE_KEY = 'yuktari-trip-planning-demo-v1';
 const emptyState = () => ({ schema:2,revision:0,mode:'bitrix',routeOptions:[],masters:[],groups:[],bookings:[],deals:[],audit:[] });
 let state = emptyState(), editingBooking = null, editingMaster = null, pendingConfirm = null;
-let month = DEMO_DATE.slice(0, 7), currentView = 'sheet';
+let month = DEMO_DATE.slice(0, 7), currentView = 'sheet',requestedView='sheet';
 const form = $('#booking-form');
 const field = name => form.elements.namedItem(name);
 const routeOptions = () => live ? state.routeOptions || [] : ROUTES.map(id => ({id,label:id}));
@@ -23,7 +24,8 @@ let pendingSync = null, dealResults = [], employeeResults = [], calendarCursor =
 
 
 function notify(message, error = false) {
-  $('#notice').textContent = message;
+  $('#notice').textContent = (error?'⚠ ':'')+message;
+  if(error)$('#notice').scrollIntoView({block:'start',behavior:'smooth'});
   $('#notice').className = 'notice' + (error ? ' error' : '');
   $('#notice').hidden = false;
 }
@@ -65,7 +67,7 @@ const funnelLabel = deal => live ? deal.funnelName || funnelOptions().find(f => 
 function renderSelectors(selectedDealId = contextId || field('dealId').value) {
   const routes = routeOptions().map(route => ({ value: route.id, label: route.label }));
   options($('#route-filter'), routes, 'Все направления');
-  options($('#booking-route'), routes);
+  options($('#booking-route'), routes, 'Без маршрута — резервные мастера');
   options($('#city-filter'), [...new Set(state.deals.map(d => d.city).concat(state.bookings.map(b => b.city)).filter(Boolean))].sort().map(city => ({ value: city, label: city })), 'Все города');
   options($('#funnel-filter'), funnelOptions().map(f => ({ value: f.id, label:f.name })), 'Все воронки');
   const masters = state.masters.filter(m=>!m.deletedAt).map(m => ({ value: m.id, label: m.name + (m.active ? '' : ' · неактивен') }));
@@ -107,9 +109,15 @@ function filteredBookings() {
       && (!$('#master-filter').value || masterIds(b).includes($('#master-filter').value))
       && (!$('#type-filter').value || deal.type === $('#type-filter').value)
       && (!$('#city-filter').value || (b.city || deal.city) === $('#city-filter').value)
+      && (!$('#assignment-filter').value || assignmentStatus(b)===$('#assignment-filter').value)
       && ($('#show-cancelled').checked || b.status !== 'cancelled')
       && (!search || [deal.client, b.city || deal.city, b.region, b.district, deal.phone, deal.id, b.address].join(' ').toLocaleLowerCase('ru').includes(search));
   });
+}
+function masterNames(ids){return ids.map(id=>state.masters.find(m=>m.id===id)?.name || 'Сотрудник удален').join(', ');}
+function candidateSummary(b){
+  if(b.dayRouteMasterIds?.length)return '<div class="candidate-list"><strong>Мастера по маршрутам на этот день</strong><span>'+escape(masterNames(b.dayRouteMasterIds))+'</span><strong>Подходящие мастера по графику и маршрутам из настроек</strong><span>'+escape(masterNames(b.settingsMasterIds || []) || 'Нет')+'</span></div>';
+  return '<div class="candidate-list"><strong>Подходящие мастера</strong><span>'+escape(masterNames(b.candidateIds || []) || 'Нет подходящих мастеров')+'</span></div>';
 }
 function bookingRow(b, index) {
   const deal = state.deals.find(d => d.id === b.dealId);
@@ -123,9 +131,9 @@ function bookingRow(b, index) {
     <td><span class="cell-title">${escape(deal.client)}</span>${escape(b.city || deal.city)}<span class="cell-detail">${escape(routeLabel(b.route))}</span>${live ? `<a class="text-link cell-detail" href="${escape(deal.url)}" target="_blank" rel="noopener noreferrer">Сделка №${escape(deal.id)}</a>` : `<button class="text-link cell-detail" type="button" data-edit="${escape(b.id)}">Демо-сделка №${escape(deal.id)}</button>`}<span class="cell-detail">${escape(funnelLabel(deal))}</span></td>
     <td>${escape(b.address)}${b.apartment ? `<span class="cell-detail">Кв. / офис ${escape(b.apartment)}</span>` : ''}</td><td>${escape(deal.phone || '—')}</td>
     <td>${deal.products.map(p => `<div class="cell-product">${escape(p.name)}<span class="cell-detail">${escape(p.quantity ?? 1)} × ${money(p.price, p.currency)}</span></div>`).join('')}<span class="cell-detail">Работа: ${b.duration} мин.</span></td>
-    <td><span class="cell-window">${escape(b.windowStart)}–${escape(b.windowEnd)}</span><div class="cell-comment">${escape(b.comment || 'Без дополнительных пожеланий')}</div><span class="cell-detail">Резерв мастера: ${escape(b.actualStart)}–${time(minutes(b.actualStart) + b.duration)}</span></td>
-    <td><span class="cell-title">${escape(master?.name || 'Не назначен')}</span><span class="status ${escape(b.status)}">${live ? escape(deal.completion || STATUSES[b.status]) : STATUSES[b.status]}</span>${errors.map(error => `<span class="conflict-text">${escape(error)}</span>`).join('')}</td>
-    <td><button class="button small" type="button" data-edit="${escape(b.id)}">Открыть</button></td></tr>`;
+    <td><span class="cell-window">${escape(b.windowStart)}–${escape(b.windowEnd)}</span><div class="cell-comment">${escape(b.comment || 'Без дополнительных пожеланий')}</div><span class="cell-detail">${assignmentStatus(b)==='assigned'?'Резерв мастера':'Время выезда'}: ${escape(b.actualStart)}–${time(minutes(b.actualStart) + b.duration)}</span></td>
+    <td><span class="cell-title">${escape(master?.name || 'Не назначен')}</span><span class="assignment-status ${assignmentStatus(b)}"><span class="status-dot" aria-hidden="true"></span>${assignmentStatus(b)==='assigned'?'Мастер назначен':'Ожидает назначения'}</span>${candidateSummary(b)}${errors.map(error => `<span class="conflict-text">${escape(error)}</span>`).join('')}</td>
+    <td><div class="row-actions">${b.status!=='cancelled'?`<button class="button small" type="button" data-assign="${escape(b.id)}">Назначить мастера</button><button class="button small danger" type="button" data-cancel="${escape(b.id)}">Отменить выезд</button>`:'Отменён'}</div></td></tr>`;
 }
 function renderSheet() {
   const date = $('#sheet-date').value, route = $('#route-filter').value;
@@ -153,7 +161,7 @@ function renderSheet() {
     const capacity = shift ? minutes(shift.end) - minutes(shift.start) : 0;
     return `<div class="capacity-item ${shift ? '' : 'off'}"><strong>${escape(m.name)}</strong><p class="shift">${shift ? `${shift.start}–${shift.end}` : 'Выходной / не работает'}</p><p>${all.length} выездов · ${duration} мин. работ, все маршруты</p>${capacity ? `<div class="load-track"><meter min="0" max="${capacity}" value="${Math.min(capacity, duration)}" aria-label="Минуты работ из смены ${escape(m.name)}"></meter></div>` : ''}<button class="text-link cell-detail" type="button" data-schedule="${escape(m.id)}">График</button></div>`;
   }).join('') || '<p class="empty-message">Нет мастеров для выбранных фильтров.</p>';
-  document.querySelectorAll('#view-sheet [data-edit],#view-sheet [data-cancel],#view-sheet [data-new],#new-booking').forEach(button=>button.hidden=!canView('booking'));
+  document.querySelectorAll('#view-sheet [data-edit],#view-sheet [data-new],#new-booking').forEach(button=>button.hidden=!canView('booking'));
   document.querySelectorAll('#view-sheet [data-schedule]').forEach(button=>button.hidden=!canView('schedule'));
 }
 function draftFromForm() {
@@ -169,11 +177,48 @@ function renderDealInfo() {
 }
 function updateAvailability() {
   const result = findSlot(draftFromForm(), state, editingBooking);
-  $('#save-booking').disabled = Boolean(result.error) || Boolean(pendingSync && pendingSync.dealId===field('dealId').value) || Boolean(runtimeInfo.error) || Boolean(runtimeInfo.loading);
+  const choices=$('#booking-any-master').checked ? state.masters.filter(m=>!m.deletedAt) : state.masters.filter(m=>(result.masterIds || []).includes(m.id));
+  options($('#booking-assignee'),choices.map(m=>({value:m.id,label:m.name})),'Ожидает назначения');
+  $('#save-booking').disabled = Boolean(pendingSync && pendingSync.dealId===field('dealId').value) || Boolean(runtimeInfo.error) || Boolean(runtimeInfo.loading);
   $('#availability-result').innerHTML = pendingSync?.dealId===field('dealId').value
     ? '<p class="availability-detail">Проверяем подтверждение сохранения…</p>' : result.error
     ? `<p class="availability-detail">${escape(pendingSync?.dealId===field('dealId').value ? 'Проверяем подтверждение сохранения…' : result.error)}</p>`
-    : `<h3 class="availability-title ok">Подходящие мастера</h3><p class="availability-detail">Автоматическое назначение<strong>${escape((result.masterIds || []).map(id=>state.masters.find(m=>m.id===id)?.name).join(', '))}</strong></p><p class="availability-detail">Предлагаемый резерв<strong>${result.actualStart}–${time(minutes(result.actualStart) + Number(field('duration').value))}</strong></p><p class="availability-detail">Окно клиента<strong>${escape(field('windowStart').value)}–${escape(field('windowEnd').value)}</strong></p><p class="field-help">Доступность будет повторно проверена при сохранении.</p>`;
+    : candidateSummary({...result,candidateIds:result.masterIds})+`<p class="availability-detail">Время выезда<strong>${result.actualStart}–${time(minutes(result.actualStart) + Number(field('duration').value))}</strong></p>`;
+}
+$('#booking-any-master').addEventListener('change',updateAvailability);
+let assigningBooking=null;
+function assignmentChoices(){
+ const b=state.bookings.find(b=>b.id===assigningBooking);if(!b)return;
+ const candidates=$('#assign-any').checked?state.masters.filter(m=>!m.deletedAt):state.masters.filter(m=>(b.candidateIds || []).includes(m.id));
+ options($('#assign-master'),candidates.map(m=>({value:m.id,label:m.name})),'Ожидает назначения — снять мастера');
+}
+async function openAssignment(id){
+ try{
+  if(live)await loadLiveCalendar();
+  const b=state.bookings.find(b=>b.id===id);if(!b)return;
+  assigningBooking=id;$('#assign-any').checked=false;assignmentChoices();
+  const assigned=masterIds(b)[0];if(assigned){$('#assign-any').checked=true;assignmentChoices();$('#assign-master').value=assigned;}
+  $('#assign-dialog').showModal();
+ }catch(error){notify(error.message,true);}
+}
+$('#assign-any').addEventListener('change',assignmentChoices);
+$('#assign-form').addEventListener('submit',async event=>{
+ event.preventDefault();const b=state.bookings.find(b=>b.id===assigningBooking),masterId=$('#assign-master').value;if(!b)return;
+ try{
+  if(masterId){const issue=assignmentError(masterId,b,state);if(issue)throw new Error(issue);}
+  if(live){const result=await api('/bookings/'+encodeURIComponent(b.id)+'/assign',{masterId,revision:state.revision});state.bookings=state.bookings.map(b=>b.id===result.booking.id?result.booking:b);state.revision=result.revision;}
+  else if(!await commit(next=>{const booking=next.bookings.find(row=>row.id===b.id);booking.masterIds=masterId?[masterId]:[];booking.masterId=masterId;},masterId?'Мастер назначен.':'Назначение снято.'))return;
+  $('#assign-dialog').close();renderAll();notify(masterId?'Мастер назначен.':'Назначение снято. Ожидает назначения.');if(live)await loadLiveCalendar();
+ }catch(error){notify(error.message,true);}
+});
+async function cancelFromSheet(id){
+ const booking=state.bookings.find(b=>b.id===id);if(!booking)return;
+ askConfirm('Точно отменить выезд? Дата и окно приезда в сделке будут очищены, назначенный мастер освободится.',async()=>{
+  try{
+   if(live){const result=await api('/bookings/'+encodeURIComponent(id)+'/cancel',{operationId:crypto.randomUUID()});mergeDeal(result);renderAll();notify('Выезд отменён.');}
+   else await commit(next=>{next.bookings.find(b=>b.id===id).status='cancelled';},'Выезд отменён.');
+  }catch(error){notify(error.message,true);}
+ });
 }
 function fillBooking(values) {
   form.reset();
@@ -182,13 +227,15 @@ function fillBooking(values) {
     if (control) { if (control.type === 'checkbox') control.checked = Boolean(value); else control.value = value; }
   }
   if(live && values.dealId){const d=state.deals.find(d=>d.id===values.dealId);$('#deal-search').value=d ? '№'+d.id+' · '+(d.title||d.client) : '';}
+  $('#booking-any-master').checked=false;
   renderDealInfo(); updateAvailability();
+  if(values.assignedMasterId){$('#booking-any-master').checked=true;updateAvailability();$('#booking-assignee').value=values.assignedMasterId;}
 }
 function resetBooking(position = '09:00', preferredDeal) {
   editingBooking = null;
   const deal = state.deals.find(d => d.id === preferredDeal) || (live ? { id: '', address: '', apartment: '', years: '', comment: '' } : state.deals.find(d => !state.bookings.some(b => b.dealId === d.id && b.status !== 'cancelled')) || state.deals[0]);
-  fillBooking({ dealId: deal.id, date: $('#sheet-date').value || DEMO_DATE, route: deal.route || $('#route-filter').value || routeOptions()[0]?.id || '', address: deal.address, city: deal.city, region: deal.region, district: deal.district, apartment: deal.apartment, years: deal.years, windowStart: position, windowEnd: time(Math.min(1080, minutes(position) + 180)), position, duration: 30, comment: deal.comment, status: 'planned', lat: '', lon: '' });
-  $('#booking-title').textContent = 'Запись из сделки'; $('#save-booking').textContent = 'Подтвердить запись'; $('#cancel-booking').hidden = true;
+  fillBooking({ dealId: deal.id, date: $('#sheet-date').value || DEMO_DATE, route: deal.route || $('#route-filter').value || '', address: deal.address, city: deal.city, region: deal.region, district: deal.district, apartment: deal.apartment, years: deal.years, windowStart: position, windowEnd: time(Math.min(1080, minutes(position) + 180)), position, duration: '', comment: deal.comment, status: 'planned', lat: '', lon: '' });
+  $('#booking-title').textContent = 'Запись из сделки'; $('#save-booking').textContent = 'Подтвердить запись'
 }
 async function editBooking(id) {
   if (live) { const item = state.bookings.find(b => b.id === id); if (item) await loadLiveDeal(item.dealId); return; }
@@ -198,7 +245,7 @@ async function editBooking(id) {
   fillBooking({ ...booking, status: booking.status === 'cancelled' ? 'planned' : booking.status });
   $('#booking-title').textContent = `Выезд по демо-сделке №${booking.dealId}`;
   $('#save-booking').textContent = booking.status === 'cancelled' ? 'Восстановить запись' : 'Сохранить изменения';
-  $('#cancel-booking').hidden = booking.status === 'cancelled'; showView('booking');
+
 }
 function askConfirm(message, action) {
   $('#confirm-text').textContent = message; pendingConfirm = action; $('#confirm-dialog').showModal();
@@ -221,7 +268,13 @@ function renderMasters() {
   $('#masters-grid').innerHTML=state.masters.filter(m=>!m.deletedAt).map(m=>'<article class="panel master-card"><h3>'+escape(m.name)+'</h3><p>'+(m.active?'Активен':'Неактивен')+(m.source==='manual'?' · Добавлен вручную':'')+'</p><p>'+routesFor(m,state).map(routeLabel).map(escape).join(', ')+'</p><p>Воронки: '+(m.funnels || []).map(id=>funnelOptions().find(f=>f.id===id)?.name || id).map(escape).join(', ')+'</p><p>'+state.bookings.filter(b=>masterIds(b).includes(m.id)&&b.status!=='cancelled').length+' назначенных выездов</p><button class="button small" type="button" data-master="'+escape(m.id)+'">Редактировать</button><button class="button small" type="button" data-schedule="'+escape(m.id)+'">График</button><button class="button small danger" type="button" data-master-delete="'+escape(m.id)+'">Удалить</button></article>').join('') || '<p class="empty-message">Мастеров пока нет.</p>';
   if(live && !runtimeInfo.canManage)document.querySelectorAll('#masters-grid [data-master],#masters-grid [data-master-delete]').forEach(button=>button.hidden=true);
   document.querySelectorAll('#masters-grid [data-schedule]').forEach(button=>button.hidden=!canView('schedule'));
+  $('#reserve-masters').innerHTML=state.masters.filter(m=>!m.deletedAt).map(m=>'<label class="check"><input type="checkbox" value="'+escape(m.id)+'" '+(m.reserve?'checked':'')+' '+(live&&!runtimeInfo.canManage?'disabled':'')+'>'+escape(m.name)+'</label>').join('');
+  $('#save-reserve').hidden=live&&!runtimeInfo.canManage;
 }
+$('#save-reserve').addEventListener('click',async()=>{
+ const ids=[...document.querySelectorAll('#reserve-masters input:checked')].map(el=>el.value);
+ await commit(next=>next.masters.forEach(m=>{if(!m.deletedAt)m.reserve=ids.includes(m.id);}), 'Резервные мастера сохранены.');
+});
 function syncMasterChecks(){
   for(const [id,name] of [['master-all-directions','directions'],['master-all-funnels','funnels']]){
     const boxes=[...$('#master-form').querySelectorAll('input[name="'+name+'"]')],count=boxes.filter(b=>b.checked).length;
@@ -296,62 +349,26 @@ function openMaster(id = null) {
   $('#master-dialog-title').textContent = master ? 'Редактирование мастера' : 'Новый мастер';
   $('#master-error').hidden = true; $('#master-dialog').showModal();
 }
-const dayNames = ['Воскресенье', 'Понедельник', 'Вторник', 'Среда', 'Четверг', 'Пятница', 'Суббота'];
-function selectedMaster() { return state.masters.find(m => !m.deletedAt && m.id === $('#schedule-master').value) || state.masters.find(m=>!m.deletedAt); }
-function renderSchedule() {
-  const master = selectedMaster();
-  if (!master) { $('#week-grid').innerHTML = '<p class="muted">Сначала добавьте мастера из сотрудников Битрикс24.</p>'; $('#month-grid').innerHTML = ''; $('#exceptions-list').textContent = 'Мастер не выбран.'; $('#schedule-conflicts').hidden = true; $('#week-form').querySelector('button[type=submit]').disabled = true; $('#exception-form').querySelectorAll('input,select,button').forEach(el=>el.disabled=true); return; }
-  $('#week-form').querySelector('button[type=submit]').disabled = live && !runtimeInfo.canManage; $('#exception-form').querySelectorAll('input,select,button').forEach(el=>el.disabled=live && !runtimeInfo.canManage);
-  $('#week-grid').innerHTML = [1, 2, 3, 4, 5, 6, 0].map(day => {
-    const shift = master.week[day];
-    return `<div class="week-row"><strong>${dayNames[day]}</strong><label class="check"><input name="work-${day}" type="checkbox" data-work="${day}" ${shift ? 'checked' : ''}>Рабочий</label><label>Начало<input name="start-${day}" type="time" value="${shift?.start || '09:00'}" ${shift ? '' : 'disabled'} required></label><label>Окончание<input name="end-${day}" type="time" value="${shift?.end || '18:00'}" ${shift ? '' : 'disabled'} required></label></div>`;
-  }).join('');
-  const problematic = state.bookings.filter(b => masterIds(b).includes(master.id) && conflicts(b, state).length);
-  $('#schedule-conflicts').hidden = !problematic.length;
-  $('#schedule-conflicts').innerHTML = `Есть конфликтующие назначения (${problematic.length}): ` + problematic.map(b => `<button class="text-link" type="button" data-edit="${escape(b.id)}">№${escape(b.dealId)} · ${escape(b.date)} ${escape(b.actualStart)}</button>`).join(' · ');
-  $('#exceptions-list').innerHTML = Object.entries(master.exceptions).sort(([a], [b]) => a.localeCompare(b)).map(([date, shift]) => `<div class="exception-item"><strong>${dateLabel(date)}</strong><span>${shift ? `${shift.start}–${shift.end}` : 'Выходной / отсутствие'}</span><button class="text-link" type="button" data-exception="${date}">Изменить</button></div>`).join('') || '<p class="muted">Исключений пока нет.</p>';
-  if(live&&!runtimeInfo.canManage)$('#week-grid').querySelectorAll('input').forEach(el=>el.disabled=true);
-  renderMonth(); loadException();
-}
-function renderMonth() {
-  const master = selectedMaster(); if (!master) return; const first = `${month}-01`, offset = (new Date(`${first}T12:00:00Z`).getUTCDay() + 6) % 7;
-  const days = new Date(Number(month.slice(0, 4)), Number(month.slice(5)), 0).getDate();
-  $('#month-title').textContent = new Intl.DateTimeFormat('ru-BY', { month: 'long', year: 'numeric', timeZone: 'UTC' }).format(new Date(`${first}T12:00:00Z`));
-  $('#month-grid').innerHTML = '<span></span>'.repeat(offset) + Array.from({ length: days }, (_, index) => {
-    const date = `${month}-${String(index + 1).padStart(2, '0')}`, shift = shiftFor(master, date);
-    return `<button type="button" class="month-day ${shift ? '' : 'off'} ${Object.hasOwn(master.exceptions, date) ? 'exception' : ''} ${date === $('#exception-date').value ? 'selected' : ''}" data-exception="${date}" aria-label="${dateLabel(date)}, ${shift ? `${shift.start}–${shift.end}` : 'выходной'}"><strong>${index + 1}</strong><span>${shift ? `${shift.start}–${shift.end}` : 'Выходной'}</span></button>`;
-  }).join('');
-}
-function loadException() {
-  const master = selectedMaster(); if (!master) return; const date = $('#exception-date').value;
-  const shift = shiftFor(master, date);
-  $('#exception-mode').value = shift ? 'shift' : 'off';
-  $('#exception-form').elements.namedItem('start').value = shift?.start || '09:00';
-  $('#exception-form').elements.namedItem('end').value = shift?.end || '18:00';
-  toggleExceptionTimes();
-}
-function toggleExceptionTimes() {
-  const off = $('#exception-mode').value === 'off';
-  $('#exception-times').hidden = off;
-  $('#exception-times').querySelectorAll('input').forEach(input => input.disabled = off || (live && !runtimeInfo.canManage));
-}
+function renderSchedule(){scheduleUI.render();}
 function renderAll() { renderSelectors(); renderSheet(); renderMasters(); renderSchedule(); if (currentView === 'booking') { renderDealInfo(); updateAvailability(); } }
 
 document.addEventListener('click', event => {
   const button = event.target.closest('button'); if (!button) return;
-  if (button.dataset.view) { if (!runtimeInfo.error && !runtimeInfo.loading) $('#notice').hidden = true; showView(button.dataset.view); }
+  if (button.dataset.view) { requestedView=button.dataset.view; if (!runtimeInfo.error && !runtimeInfo.loading) $('#notice').hidden = true; showView(button.dataset.view); }
   if ((runtimeInfo.loading || runtimeInfo.error) && !button.dataset.view) return;
-  if (button.dataset.new) { if (live && contextId) loadLiveDeal(contextId); else { resetBooking(button.dataset.new); showView('booking'); } }
+  if (button.dataset.new) { if (live && contextId) {showView('booking');void loadLiveDeal(contextId);} else { resetBooking(button.dataset.new); showView('booking'); } }
   if (button.dataset.edit) editBooking(button.dataset.edit);
+  if(button.dataset.assign)openAssignment(button.dataset.assign);
+  if(button.dataset.cancel)cancelFromSheet(button.dataset.cancel);
+  if(button.dataset.closeDialog)$('#'+button.dataset.closeDialog).close();
   if (button.dataset.master) openMaster(button.dataset.master);
   if(button.dataset.masterDelete)confirmDeleteMaster(button.dataset.masterDelete);
 
   if (button.dataset.schedule) { $('#schedule-master').value = button.dataset.schedule; showView('schedule'); }
-  if (button.dataset.exception) { $('#exception-date').value = button.dataset.exception; month = button.dataset.exception.slice(0, 7); loadException(); renderMonth(); }
 });
-for (const id of ['sheet-date', 'route-filter', 'city-filter', 'funnel-filter', 'master-filter', 'type-filter', 'show-cancelled']) $('#' + id).addEventListener('change', renderSheet);
+for (const id of ['sheet-date', 'route-filter', 'city-filter', 'funnel-filter', 'master-filter', 'type-filter', 'show-cancelled', 'assignment-filter']) $('#' + id).addEventListener('change', renderSheet);
 $('#search-filter').addEventListener('input', renderSheet);
-$('#new-booking').addEventListener('click', () => { if (live && contextId) { loadLiveDeal(contextId); return; } resetBooking(); showView('booking'); });
+$('#new-booking').addEventListener('click', () => { if (live && contextId) { showView('booking');void loadLiveDeal(contextId); return; } resetBooking(); showView('booking'); });
 form.addEventListener('input', updateAvailability);
 $('#booking-deal').addEventListener('change', async () => {
   if (live) { await loadLiveDeal(field('dealId').value); return; }
@@ -363,23 +380,17 @@ form.addEventListener('submit', async event => {
   if (await commit(next => {
     if (next.bookings.some(b => b.dealId === draft.dealId && b.status !== 'cancelled' && b.id !== editingBooking)) throw new Error('В этой сделке уже есть активный выезд. Откройте его для переноса.');
     const slot = findSlot(draft, next, editingBooking); if (slot.error) throw new Error(slot.error);
-    const booking = { ...draft, ...slot, id: editingBooking || crypto.randomUUID() };
+    const chosen=$('#booking-assignee').value;if(chosen){const issue=assignmentError(chosen,{...draft,actualStart:slot.actualStart},next,editingBooking);if(issue)throw new Error(issue);}
+    const booking = { ...draft, ...slot,manualAssignment:Boolean(chosen),candidateIds:slot.masterIds,masterIds:chosen?[chosen]:[],masterId:chosen, id: editingBooking || crypto.randomUUID() };
     const index = next.bookings.findIndex(b => b.id === editingBooking);
     if (index >= 0) next.bookings[index] = booking; else next.bookings.push(booking);
     const deal = next.deals.find(d => d.id === draft.dealId);
     Object.assign(deal, { address: draft.address, city: draft.city, region: draft.region, district: draft.district, apartment: draft.apartment, years: draft.years, comment: draft.comment, date: draft.date, route: draft.route, windowStart: draft.windowStart, windowEnd: draft.windowEnd, duration: draft.duration, service: deal.products.map(p => p.name).join('; '), demoStage: 'Время назначено' });
-  }, editingBooking ? 'Выезд изменён. Демо-сделка и маршрутный лист обновлены.' : 'Выезд сохранён. Мастер назначен автоматически.')) {
-    $('#sheet-date').value = draft.date; $('#route-filter').value = draft.route; $('#city-filter').value = ''; $('#funnel-filter').value = ''; $('#master-filter').value = ''; $('#type-filter').value = ''; $('#search-filter').value = ''; showView('sheet');
+  }, editingBooking ? 'Выезд изменён. Демо-сделка и маршрутный лист обновлены.' : 'Выезд сохранён. Ожидает назначения мастера.')) {
+    $('#sheet-date').value = draft.date; $('#route-filter').value = draft.route;
+    editingBooking=state.bookings.find(b=>b.dealId===draft.dealId)?.id || null;
+    if(live)await loadLiveDeal(draft.dealId);
   }
-});
-$('#cancel-booking').addEventListener('click', () => {
-  const id = editingBooking;
-  askConfirm('Отменить выезд? В режиме CRM будут очищены дата и границы окна в сделке; резерв освободится после подтверждения записи.', async () => {
-    if (await commit(next => {
-      const booking = next.bookings.find(b => b.id === id); if (!booking) throw new Error('Запись не найдена.');
-      booking.status = 'cancelled'; next.deals.find(d => d.id === booking.dealId).demoStage = 'Пересогласовать время';
-    }, 'Выезд отменён, резерв мастера освобождён.')) { resetBooking(); showView('sheet'); }
-  });
 });
 $('#confirm-no').addEventListener('click', () => { pendingConfirm = null; $('#confirm-dialog').close(); });
 $('#confirm-yes').addEventListener('click', () => { const action = pendingConfirm; pendingConfirm = null; $('#confirm-dialog').close(); action?.(); });
@@ -406,38 +417,6 @@ $('#master-form').addEventListener('submit', async event => {
     else next.masters.push({ ...changes, id: crypto.randomUUID(), week: structuredClone(createDemoState().masters[0].week), exceptions: {} });
   }, 'Данные мастера сохранены. Доступность и конфликты пересчитаны.')) $('#master-dialog').close();
 });
-$('#schedule-master').addEventListener('change', renderSchedule);
-$('#week-form').addEventListener('change', event => {
-  const day = event.target.dataset.work; if (day === undefined) return;
-  for (const key of ['start', 'end']) $('#week-form').elements.namedItem(`${key}-${day}`).disabled = !event.target.checked;
-});
-$('#week-form').addEventListener('submit', async event => {
-  event.preventDefault(); const data = new FormData(event.currentTarget), week = {};
-  for (let day = 0; day < 7; day++) {
-    if (!data.has(`work-${day}`)) continue;
-    const start = data.get(`start-${day}`), end = data.get(`end-${day}`);
-    if (!Number.isFinite(minutes(start)) || !Number.isFinite(minutes(end)) || minutes(start) >= minutes(end)) { notify(`${dayNames[day]}: окончание смены должно быть позже начала.`, true); return; }
-    week[day] = { start, end };
-  }
-  const id = selectedMaster().id;
-  await commit(next => next.masters.find(m => m.id === id).week = week, 'Рабочая неделя сохранена. Проверьте конфликтующие назначения.');
-});
-$('#exception-mode').addEventListener('change', toggleExceptionTimes);
-$('#exception-date').addEventListener('change', () => { if (!validDate($('#exception-date').value)) return; month = $('#exception-date').value.slice(0, 7); loadException(); renderMonth(); });
-$('#exception-form').addEventListener('submit', async event => {
-  event.preventDefault(); const data = new FormData(event.currentTarget), date = data.get('date'), id = selectedMaster().id;
-  if (!validDate(date)) { notify('Выберите корректную дату исключения.', true); return; }
-  const shift = data.get('mode') === 'off' ? null : { start: data.get('start'), end: data.get('end') };
-  if (shift && (!Number.isFinite(minutes(shift.start)) || !Number.isFinite(minutes(shift.end)) || minutes(shift.start) >= minutes(shift.end))) { notify('Окончание смены должно быть позже начала.', true); return; }
-  await commit(next => next.masters.find(m => m.id === id).exceptions[date] = shift, 'Исключение сохранено. Доступность выездов пересчитана.');
-});
-$('#remove-exception').addEventListener('click', async () => {
-  const date = $('#exception-date').value, id = selectedMaster().id;
-  if (!validDate(date)) { notify('Выберите дату.', true); return; }
-  await commit(next => { delete next.masters.find(m => m.id === id).exceptions[date]; }, 'Для выбранной даты восстановлен обычный график.');
-});
-function moveMonth(direction) { const next = new Date(`${month}-15T12:00:00Z`); next.setUTCMonth(next.getUTCMonth() + direction); month = next.toISOString().slice(0, 7); renderMonth(); }
-$('#month-prev').addEventListener('click', () => moveMonth(-1)); $('#month-next').addEventListener('click', () => moveMonth(1));
 window.addEventListener('storage', event => {
   if (live) return;
   if (event.key !== STORAGE_KEY && event.key !== null) return;
@@ -470,11 +449,10 @@ async function loadLiveDeal(id) {
     editingBooking = booking?.status !== 'cancelled' ? booking?.id || null : null;
     fillBooking({ ...deal, dealId: deal.id, date: deal.date || $('#sheet-date').value,
       windowStart: deal.windowStart || '09:00', windowEnd: deal.windowEnd || '12:00',
-      position: booking?.position || '09:00', duration: deal.duration || 30 });
+      position: booking?.position || '09:00', duration: deal.duration || '',assignedMasterId:masterIds(booking || {})[0] || '' });
     $('#booking-title').textContent = `Выезд по сделке №${deal.id}`;
     $('#save-booking').textContent = booking && booking.status !== 'cancelled' ? 'Сохранить изменения' : 'Подтвердить запись';
-    $('#cancel-booking').hidden = !booking || booking.status === 'cancelled';
-    showView('booking');
+
   } catch (error) { notify(error.message, true); }
 }
 let calendarGeneration = 0;
@@ -503,7 +481,7 @@ async function loadLiveCalendar(more = false) {
   } catch (error) { if (generation === calendarGeneration) notify(error.message, true); }
   finally { if (generation === calendarGeneration) { calendarLoading = false; $('#refresh-calendar').disabled = false; } }
 }
-async function commitLive(change) {
+async function commitLive(change,message) {
   try {
     const next = structuredClone(state); change(next);
     const changed = next.bookings.find(b => JSON.stringify(b) !== JSON.stringify(state.bookings.find(old => old.id === b.id)));
@@ -511,14 +489,14 @@ async function commitLive(change) {
       if(pendingSync?.dealId===changed.dealId){notify('Подтверждение сохранения ещё проверяется.');return false;}
       const deal = state.deals.find(d => d.id === changed.dealId);
       if (!deal?.revision) throw new Error('Загрузите актуальную сделку перед сохранением.');
-      pendingSync = { dealId:changed.dealId, operationId: crypto.randomUUID(), expectedRevision: deal.revision, draft: changed, cancel: changed.status === 'cancelled' };
+      pendingSync = { dealId:changed.dealId, operationId: crypto.randomUUID(), expectedRevision: deal.revision,assignedMasterId:masterIds(changed)[0] || '', draft: changed, cancel: changed.status === 'cancelled' };
       updateAvailability();
       const result = await api('/bookings', pendingSync);
       mergeDeal(result); pendingSync = null;
       renderAll(); notify('Выезд сохранён.');tripUpdates?.postMessage('changed');
     } else {
       const result = await api('/settings', { revision: state.revision, masters: next.masters.filter(m=>!m.deletedAt) });
-      Object.assign(state, result); renderAll(); notify('Настройки сохранены на сервере приложения.');
+      Object.assign(state, result); renderAll(); notify(message || 'Настройки сохранены на сервере приложения.');
     }
     return true;
   } catch (error) {
@@ -627,7 +605,7 @@ async function initializeRuntime() {
       $('#view-booking .section-heading .muted').hidden = true;
       $('.app-footer span').textContent = `Версия ${runtimeInfo.version || 'не определена'} · Битрикс24`;
       const now = new Intl.DateTimeFormat('sv-SE', {timeZone:'Europe/Minsk'}).format(new Date());
-      $('#sheet-date').value = now; $('#exception-date').value = now; month = now.slice(0,7);
+      $('#sheet-date').value = now; scheduleUI.setDate(now);
       $('#add-master').disabled = !runtimeInfo.canManage;
     }
     renderSelectors();
@@ -639,8 +617,9 @@ async function initializeRuntime() {
       await loadLiveDeal(contextId);
     } else if (!runtimeInfo.error && contextId && !live && state.deals.some(d => d.id === contextId)) {
       const booking = state.bookings.find(b => b.dealId === contextId);
-      if (booking) editBooking(booking.id); else { resetBooking('09:00',contextId); showView('booking'); }
+      if (booking) editBooking(booking.id); else resetBooking('09:00',contextId);
     } else if (!runtimeInfo.error && live) { if(canView('booking'))void loadDealChoices(''); if(canView('sheet'))await loadLiveCalendar(); }
+    if(!runtimeInfo.error && canView(requestedView))showView(requestedView);
     if (runtimeInfo.error) {
       disableDataControls(true);
       notify(runtimeInfo.error + ' Нажмите «Повторить загрузку». Разделы доступны, сохранение отключено до восстановления данных.', true);
@@ -659,6 +638,7 @@ $('#retry-connection').addEventListener('click', () => initializeRuntime());
 createPicker($('#deal-search'),$('#booking-deal'));
 createPicker($('#employee-search'),$('#master-employee'));
 createPicker($('#access-search'),$('#access-employee'));
+const scheduleUI=setupSchedule({state:()=>state,canManage:()=>!live || Boolean(runtimeInfo.canManage),commit,routeOptions,notify,escape,dateLabel});
 renderAll(); resetBooking();
 void initializeRuntime();
 setInterval(() => { if (live && currentView === 'sheet' && document.visibilityState==='visible' && !calendarLoading && !document.querySelector('dialog[open]')) loadLiveCalendar(); }, 15000);

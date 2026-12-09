@@ -20,11 +20,11 @@ function recordFromDeal(deal, old) {
   const from = minutes(deal.windowStart);
   const values = old?.syncState === 'pending' ? {...deal,...old} : deal;
   return {
-    id: old?.id || `crm-${deal.id}`, dealId: deal.id, date: values.date || old?.date,
+    id: old?.id || `crm-${deal.id}`, source:old?'application':'crm', dealId: deal.id, date: values.date || old?.date,
     address: values.address, apartment: values.apartment, route: values.route, years: values.years,
     windowStart: values.windowStart, windowEnd: values.windowEnd, duration: values.duration, comment: values.comment,
-    position: old?.position || (Number.isFinite(from) ? time(Math.max(540, Math.min(1050, Math.floor(from / 30) * 30))) : '09:00'),
-    actualStart: old?.actualStart || deal.windowStart || '09:00', masterId: old?.masterId || '',
+    position: old?.position || (Number.isFinite(from) ? time(Math.max(540, Math.min(1050, Math.floor(from / 30) * 30))) : ''),
+    actualStart: old?.actualStart || deal.windowStart || '', masterId: old?.masterId || '',
     masterIds:old ? masterIds(old) : [],
     candidateIds:old?.candidateIds || [],dayRouteMasterIds:old?.dayRouteMasterIds || [],settingsMasterIds:old?.settingsMasterIds || [],
     manualAssignment:old?.manualAssignment===true,

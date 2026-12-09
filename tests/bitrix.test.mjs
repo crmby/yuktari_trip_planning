@@ -27,6 +27,49 @@ async function input(f,id='101') {
   return {operationId:randomUUID(),expectedRevision:deal.revision,draft:{...deal,dealId:id,date:'2026-11-25',windowStart:'09:00',windowEnd:'10:00',duration:60,route:'81',address:'Новый адрес',apartment:'25',years:'4',comment:'Позвонить перед приездом'}};
 }
 
+test('таймаут товаров повторяется один раз; повторное чтение может восстановить услуги',async()=>{
+ const f=fixture();let calls=0;
+ const crm=createCrm(async(path,options)=>{if(path==='/deals/101/products' && ++calls===1)throw new AppError(502,'BITRIX_TIMEOUT','test timeout');return f.call(path,options);});
+ const deal=await crm.getDeal('101',context);assert.equal(calls,2);assert.equal(deal.productsUnavailable,false);assert.equal(deal.products.length,2);assert.equal(f.writes.length,0);
+});
+
+test('диагностика BITRIX_TIMEOUT называет сделку и не раскрывает ответ портала',async()=>{
+ const client=createVibeClient({appKey:'vibe_app_test',fetchImpl:async()=>new Response(JSON.stringify({success:false,error:{code:'BITRIX_TIMEOUT',message:'private portal detail'}}),{status:504})});
+ await assert.rejects(client('/deals/101/products',{authorization:context.authorization}),error=>error.code==='BITRIX_TIMEOUT' && error.message.includes('№101') && error.message.includes('не успел ответить') && !error.message.includes('private'));
+});
+
+test('постоянный таймаут услуг одной сделки не прерывает календарь; следующее чтение получает свежие товары',async()=>{
+ const f=fixture();for(const deal of f.deals.values())deal[f.dealKeys.date]='2026-12-09';
+ let fail=true;const counts=new Map();
+ const crm=createCrm(async(path,options)=>{if(path.endsWith('/products'))counts.set(path,(counts.get(path)||0)+1);if(fail && path==='/deals/101/products')throw new AppError(502,'BITRIX_TIMEOUT','test timeout');return f.call(path,options);});
+ let page=await crm.calendar('2026-12-09',null,context);assert.equal(page.deals.length,2);
+ const a=page.deals.find(d=>d.id==='101'),b=page.deals.find(d=>d.id==='102');
+ assert.equal(a.productsUnavailable,true);assert.equal(a.productsErrorCode,'BITRIX_TIMEOUT');assert.deepEqual(a.products,[]);assert.ok(a.address);assert.equal(b.products.length,2);
+ assert.equal(counts.get('/deals/101/products'),2);assert.equal(counts.get('/deals/102/products'),1);
+ fail=false;page=await crm.calendar('2026-12-09',null,context);assert.equal(page.deals[0].productsUnavailable,false);assert.equal(page.deals[0].products.length,2);assert.equal(f.writes.length,0);
+});
+
+test('ошибки авторизации услуг и прерывание задачи не превращаются в пустые товары; сетевой сбой локализуется явно',async()=>{
+ const f=fixture();
+ for(const code of ['AUTH_REQUIRED','SCOPE_DENIED','BITRIX_ERROR']){
+  let count=0;const crm=createCrm(async(path,options)=>{if(path.endsWith('/products')){count++;throw new AppError(403,code,'test refusal');}return f.call(path,options);});
+  await assert.rejects(crm.getDeal('101',context),{code});assert.equal(count,1);
+ }
+ const controller=new AbortController();let requests=0;
+ const aborted=createCrm(async(path,options)=>{if(path.endsWith('/products')){requests++;controller.abort();throw new AppError(502,'BITRIX_TIMEOUT','test aborted');}return f.call(path,options);});
+ await assert.rejects(aborted.getDeal('101',{...context,signal:controller.signal}),{code:'BITRIX_TIMEOUT'});assert.equal(requests,1);
+ const network=createCrm(async(path,options)=>{if(path.endsWith('/products'))throw new AppError(502,'VIBE_UNAVAILABLE','test network');return f.call(path,options);});
+ assert.equal((await network.getDeal('101',context)).productsErrorCode,'VIBE_UNAVAILABLE');
+});
+
+test('сохранение полей выезда при недоступных услугах не очищает товарные позиции CRM',async t=>{
+ const f=await setup(t),crm=createCrm(async(path,options)=>{if(path.endsWith('/products'))throw new AppError(502,'BITRIX_TIMEOUT','test timeout');return f.call(path,options);});
+ const service=createPlanningService({crm,store:f.store});const request=await input(f);
+ const result=await service.save(request,context);assert.equal(result.booking.source,'application');assert.equal(result.deal.productsUnavailable,true);
+ assert.equal(f.writes.length,2);assert.ok(f.writes.every(w=>!w.path.endsWith('/products')));
+ assert.equal((await f.crm.getDeal('101',context)).products.length,2);
+});
+
 test('календарь сохраняет одного мастера без запросов сотрудников и без изменения чужих данных',async t=>{
  const f=await setup(t);let calls=[];
  const crm=createCrm(async(path,options)=>{calls.push(path);if(path.startsWith('/users'))throw new Error('Список сотрудников недоступен');return f.call(path,options);});
@@ -67,7 +110,7 @@ test('из формы сохраняется выбранный рабочий �
 test('строка из заполненной даты CRM не означает создания или назначения мастера приложением',async t=>{
  const f=await setup(t);f.deals.get('101')[f.dealKeys.date]='2026-11-25';f.contacts.get('201')[f.contactKeys.address]='';
  const before=await f.store.read(),page=await f.service.calendar('2026-11-25',null,context),row=page.bookings[0];
- assert.equal(row.id,'crm-101');assert.equal(row.position,'09:00');assert.equal(row.address,'');assert.deepEqual(row.masterIds,[]);assert.deepEqual(row.candidateIds,[]);
+ assert.equal(row.id,'crm-101');assert.equal(row.source,'crm');assert.equal(row.position,'');assert.equal(row.actualStart,'');assert.equal(row.address,'');assert.deepEqual(row.masterIds,[]);assert.deepEqual(row.candidateIds,[]);
  const after=await f.store.read();assert.deepEqual(after.bookings,before.bookings);assert.deepEqual(after.audit,before.audit);assert.equal(f.writes.length,0);
 });
 

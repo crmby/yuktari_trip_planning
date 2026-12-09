@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import { CONTACT_FIELDS, DEAL_FIELDS, PLANNING_FUNNEL_IDS, normalizeField } from './fields.js';
 import { AppError, requireId } from './errors.js';
 
@@ -92,6 +93,17 @@ export function createCrm(call, { routeIblockId = '', referenceStore } = {}) {
     const value = { ...mapping, routes, funnels, iblockId, iblockType };
     return value;
   }); }
+  async function getProducts(id,context){
+    for(let attempt=0;attempt<2;attempt++){
+      try{return await api(`/deals/${requireId(id)}/products`,context,{timeoutMs:Math.min(context.timeoutMs || 10_000,12_000)});}
+      catch(error){
+        if(context.signal?.aborted)throw error;
+        if(error.code==='BITRIX_TIMEOUT' && attempt===0){await delay(350,undefined,{signal:context.signal});continue;}
+        if(['BITRIX_TIMEOUT','VIBE_UNAVAILABLE'].includes(error.code))return {data:[],unavailable:true,errorCode:error.code};
+        throw error;
+      }
+    }
+  }
   async function getRaw(id, context, meta, providedDeal, contactsCache) {
     const deal = providedDeal || (await api(`/deals/${requireId(id, 'сделки')}`, context)).data;
     const categoryId = String(deal.categoryId ?? 0);
@@ -102,8 +114,8 @@ export function createCrm(call, { routeIblockId = '', referenceStore } = {}) {
     const contactPath=`/contacts/${requireId(contactId,'контакта')}`;
     let contactRequest=contactsCache?.get(contactPath);
     if(!contactRequest){contactRequest=api(contactPath,context);contactsCache?.set(contactPath,contactRequest);}
-    const [contact, products] = await Promise.all([contactRequest, api(`/deals/${requireId(id)}/products`, context)]);
-    return { deal, contact: contact.data, products: asArray(products.data), funnel };
+    const [contact, products] = await Promise.all([contactRequest, getProducts(id,context)]);
+    return { deal, contact: contact.data, products: asArray(products.data), productsUnavailable:products.unavailable===true,productsErrorCode:products.errorCode || '', funnel };
   }
   function normalize(raw, meta, context) {
     const { deal, contact, products, funnel } = raw;
@@ -118,6 +130,8 @@ export function createCrm(call, { routeIblockId = '', referenceStore } = {}) {
       date: crmDate(d('date')), windowStart: crmTime(d('windowStart')), windowEnd: crmTime(d('windowEnd')),
       duration: Number(d('duration')) || 30, comment: scalar(d('comment')), years: scalar(d('years')),
       products: products.map(p => ({ name: scalar(p.productName), price: Number(p.price) || 0, quantity: Number(p.quantity) || 1, currency: scalar(deal.currency) })),
+      productsUnavailable:raw.productsUnavailable===true,
+      productsErrorCode:raw.productsErrorCode || '',
       revision: snapshotRevision(deal, contact, meta), url: `https://${context.portal}/crm/deal/details/${deal.id}/`,
       completion: scalar(deal.stageSemanticId) === 'S' ? 'Выполнен' : 'В работе',
     };

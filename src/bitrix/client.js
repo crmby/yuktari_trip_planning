@@ -13,13 +13,14 @@ function requestLabel(path) {
   if (labels[pathname]) return labels[pathname];
   if (/^\/lists\/\d+\/type$/.test(pathname)) return 'определение типа инфоблока маршрутов';
   if (/^\/lists\/\d+\/elements$/.test(pathname)) return 'загрузка справочника маршрутов';
-  if (/^\/deals\/\d+\/products$/.test(pathname)) return 'загрузка услуг сделки';
+  if (/^\/deals\/\d+\/products$/.test(pathname)) return 'загрузка услуг сделки №'+pathname.split('/')[2];
   if (/^\/deals\/\d+$/.test(pathname)) return 'доступ к карточке сделки';
   if (/^\/contacts\/\d+$/.test(pathname)) return 'доступ к карточке контакта';
   if (/^\/users\/\d+$/.test(pathname)) return 'доступ к карточке сотрудника';
   return 'доступ к данным';
 }
 function accessMessage(status, code) {
+  if(code==='BITRIX_TIMEOUT')return 'Битрикс24 не успел ответить на запрос.';
   if (['MISSING_API_KEY','INVALID_API_KEY','KEY_INACTIVE','KEY_EXPIRED','KEY_NOT_FOUND'].includes(code)) return 'VibeCode не принимает ключ приложения. Проверьте VIBE_APP_KEY в переменных работающего сервера: нужен действующий ключ этого OAuth-приложения. Изменение локального .env вступит в силу после доставки настроек на сервер.';
   if (code === 'SESSION_APP_MISMATCH') return 'Сессия выдана другому OAuth-приложению. VIBE_APP_KEY на сервере должен принадлежать тому приложению, через которое открыт этот интерфейс.';
   if (code === 'WRONG_AUTH_SCHEME') return 'VibeCode отклонил схему авторизации. Ключ приложения передаётся в X-Api-Key, сессия сотрудника — в Authorization.';

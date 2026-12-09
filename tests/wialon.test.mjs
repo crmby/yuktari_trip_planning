@@ -51,6 +51,22 @@ test('Wialon: требования дополняются без удалени�
   assert.deepEqual(JSON.parse(mergeCompatibility(JSON.stringify(next),'ours',false)).unitRequirements.values,['existing','new']);
   for(const value of ['not json','[]','{"unitRequirements":{"values":"x"}}','{"unitRequirements":[]}'])assert.throws(()=>mergeCompatibility(value,'ours',true),{code:'WIALON_PROFILE_INVALID'});
 });
+test('Wialon: возраст системы отдельной строкой комментария, ноль сохраняется, пустое поле пропускается',()=>{
+  for(const years of ['4',0,'0',1.5]){
+    const payload=orderPayload({...booking(),years},deal,'test','12345');
+    assert.equal(payload.p.d,`Позвонить\nСколько лет системе: ${years}\nТестовая услуга × 2`);
+  }
+  for(const years of ['',null,undefined,'   ']){
+    const payload=orderPayload({...booking(),years},deal,'test','12345');
+    assert.equal(payload.p.d,'Позвонить\nТестовая услуга × 2');
+  }
+});
+test('Wialon: ручное сохранение возраста обновляет комментарий той же заявки без нового импорта',async t=>{
+  const f=await setup(t);await f.integration.flush();
+  await f.store.transaction(async(s,p)=>{s.bookings[0].years='4';f.integration.capture(s,s.bookings[0],deal);await p(s);});
+  await f.integration.flush();assert.equal(f.remote.length,1);assert.equal(f.remote[0].p.d,'Позвонить\nСколько лет системе: 4\nТестовая услуга × 2');
+  assert.equal((await f.store.read()).bookings[0].wialon.status,'sent');assert.equal(f.calls.filter(call=>call==='import').length,1);
+});
 test('Wialon: сверка допускает округление координат и формат переноса строк, но сохраняет реальные конфликты',()=>{
   const payload=orderPayload(booking(),deal,'yuktari_test','12345'),order=structuredClone(payload);
   order.x+=3e-10;order.y-=4e-10;order.p.d=order.p.d.replaceAll('\n','\r\n')+'\r\n';order.tf=String(order.tf);order.p.ut=String(order.p.ut);

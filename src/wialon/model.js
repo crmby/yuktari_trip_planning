@@ -38,8 +38,10 @@ export function orderPayload(booking,deal,label,resourceId) {
   const point=coordinates(deal.addressValue);
   if (!point) throw new WialonError('WIALON_COORDINATES_REQUIRED','Для отправки в Wialon заполните адрес с координатами в карточке контакта и сохраните выезд повторно.');
   if (deal.productsUnavailable) throw new WialonError('WIALON_PRODUCTS_UNAVAILABLE','Услуги сделки временно недоступны. Загрузите сделку и сохраните выезд повторно.');
+  const years=String(booking.years ?? '').trim();
+  const description=[booking.comment,years!==''?'Сколько лет системе: '+years:'',(deal.products || []).map(p=>`${p.name} × ${p.quantity ?? 1}`).join('; ')].filter(Boolean).join('\n');
   return {itemId:Number(resourceId),id:0,uid:0,n:'Выезд · сделка №'+booking.dealId,
-    p:{n:deal.client || '',p:deal.phone || '',a:booking.address+(booking.apartment?', кв. / офис '+booking.apartment:''),d:[booking.comment,(deal.products || []).map(p=>`${p.name} × ${p.quantity ?? 1}`).join('; ')].filter(Boolean).join('\n'),ut:booking.duration*60,cid:label,ntf:0,r:null},
+    p:{n:deal.client || '',p:deal.phone || '',a:booking.address+(booking.apartment?', кв. / офис '+booking.apartment:''),d:description,ut:booking.duration*60,cid:label,ntf:0,r:null},
     tf:unixTime(booking.date,booking.windowStart),tt:unixTime(booking.date,booking.windowEnd),...point,r:100,u:0,f:0,trt:0,tz:10800,
     cmp:{unitRequirements:{values:[label]}},callMode:'create'};
 }

@@ -8,7 +8,7 @@ export function createWialonIntegration({config={},store,portal,client=createWia
   let pulling, exporting, timer, stopped=false, lastRead=0, health={ok:!enabled,message:enabled?'Подключение Wialon ещё не проверено.':'Wialon отключён.'};
   function configured(){if(!config.token || !config.resourceId)throw new WialonError('WIALON_CONFIG_REQUIRED','Заполните WIALON_TOKEN и WIALON_RESOURCE_ID на сервере.');}
   const savedBooking=(state,id)=>state.bookings.find(b=>b.id===id) || state.retiredBookings?.find(b=>b.id===id);
-  function show(booking,job){booking.wialon={status:job.status,code:job.code || '',orderId:job.orderId || '',message:job.message || ''};}
+  function show(booking,job){booking.wialon={status:job.status,code:job.code || '',orderId:job.orderId || '',message:job.message || '',warning:job.coordinateWarning || ''};}
   function retire(state,booking){
     const job=state.wialonJobs?.find(job=>job.id===booking.id);
     if(job && job.status!=='cancelled')Object.assign(job,{version:job.version+1,cancel:true,payload:null,status:'queued',code:'',message:'Проверяем отмену предыдущего выезда в Wialon.'});
@@ -74,9 +74,14 @@ export function createWialonIntegration({config={},store,portal,client=createWia
       if(!job.orderId){job.orderId=String(order.id);job.orderUid=String(order.uid);changed=true;}
       if(booking.status==='cancelled')continue;
       const differences=orderDifferences(order,job.payload);
-      if(differences.length){
+      const coordinateWarning=differences.some(field=>field==='x' || field==='y')?'Координаты точки в Wialon отличаются от сохранённого адреса. Проверьте точку в Logistics.':'';
+      if((job.coordinateWarning || '')!==coordinateWarning){job.coordinateWarning=coordinateWarning;show(booking,job);changed=true;}
+      const blockingDifferences=differences.filter(field=>field!=='x' && field!=='y');
+      // Assignment and its busy reservation do not depend on geocoder rounding
+      // or a point edited in Logistics. Keep export/readback verification strict.
+      if(blockingDifferences.length){
         if(['queued','sending'].includes(job.status))continue; // An explicit edit is waiting to be exported.
-        const message='В Wialon отличаются поля: '+differenceLabels(differences)+'. Проверьте заявку в Logistics.';
+        const message='В Wialon отличаются поля: '+differenceLabels(blockingDifferences)+'. Проверьте заявку в Logistics.';
         if(job.code!=='WIALON_ORDER_CHANGED' || job.message!==message){job.status='conflict';job.code='WIALON_ORDER_CHANGED';job.message=message;show(booking,job);changed=true;}
         continue;
       }
@@ -161,7 +166,7 @@ export function createWialonIntegration({config={},store,portal,client=createWia
       const unitIds=mappedUnits(candidates(booking,state),state);
       if(!await change(id,version,job=>{job.touchedUnitIds=[...new Set([...(job.touchedUnitIds || []),...unitIds])];}))return;
       await profiles({...snapshot,touchedUnitIds:[...(snapshot.touchedUnitIds || []),...unitIds]},unitIds,units);
-      if(existing && snapshot.exportedSignature===snapshot.signature && orderMatches(existing,snapshot.payload)){await change(id,version,job=>{job.status='sent';job.code='';job.message='Заявка передана в Wialon.';});return;}
+      if(existing && snapshot.exportedSignature===snapshot.signature && orderDifferences(existing,snapshot.payload).every(field=>field==='x' || field==='y')){await change(id,version,job=>{job.status='sent';job.code='';job.message='Заявка передана в Wialon.';});return;}
       if(existing?.p?.r?.id)throw new WialonError('WIALON_ORDER_IN_ROUTE','Заявка уже в маршруте Logistics. Измените маршрут вручную; принудительная перезапись отключена.');
       const claimed=await change(id,version,job=>{if(!existing && job.createUncertain)return false;job.status='sending';job.message='Отправка в Wialon…';if(!existing)job.createUncertain=true;});
       if(!claimed)return;

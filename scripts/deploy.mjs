@@ -93,7 +93,7 @@ try {
       runtime: 'node20', install: 'cd /opt/app && npm ci --omit=dev',
       start: 'cd /opt/app && node src/server.js', port: '3000', cleanDeploy: 'true',
       displayName: 'Планирование выездов', description: 'Планирование выездов сотрудников Юктари',
-      changelog: process.env.DEPLOY_CHANGELOG || 'Исправлено создание выезда после отмены: новая связь Wialon вместо старой. Повторное сохранение восстанавливает отправку при подтверждённом отсутствии прежней заявки.',
+      changelog: process.env.DEPLOY_CHANGELOG || 'Назначение мастера из Wialon больше не блокируется различием координат: точка отмечается предупреждением, график и занятость проверяются как прежде.',
       env: JSON.stringify(runtimeEnv), dataDirs: JSON.stringify([dataDir]),
     })) form.set(name, value);
     if (catalogChoice !== undefined) form.set('showInBitrix24',String(catalogChoice));

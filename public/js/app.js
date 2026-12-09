@@ -139,7 +139,7 @@ function candidateSummary(b){
   if(masterIds(b).length)return '';
   if(wialonBlocked())return '<span class="conflict-text">'+escape(wialonMessage)+'</span>';
   if(live && runtimeInfo.wialon?.enabled && b.id){
-    const masters=state.masters.filter(m=>eligible(m,b) && !assignmentError(m.id,b,state)),day=masters.filter(m=>b.route && m.routeOverrides?.[b.date]?.includes(b.route)).map(m=>m.id);
+    const deal=state.deals.find(deal=>deal.id===b.dealId),masters=state.masters.filter(m=>eligible(m,b,deal) && !assignmentError(m.id,b,state)),day=masters.filter(m=>b.route && m.routeOverrides?.[b.date]?.includes(b.route)).map(m=>m.id);
     b={...b,candidateIds:masters.map(m=>m.id),dayRouteMasterIds:day,settingsMasterIds:masters.filter(m=>!day.includes(m.id)).map(m=>m.id)};
   }
   if(b.dayRouteMasterIds?.length)return '<div class="candidate-list"><strong class="candidate-heading day-candidates">Мастера по маршрутам на этот день</strong><span>'+escape(masterNames(b.dayRouteMasterIds))+'</span><strong class="candidate-heading settings-candidates">Подходящие мастера по графику и маршрутам</strong><span>'+escape(masterNames(b.settingsMasterIds || []) || 'Нет')+'</span></div>';

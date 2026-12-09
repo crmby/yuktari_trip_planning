@@ -38,11 +38,11 @@ test('выходной и сокращённая смена изменяют д�
   assert.ok(conflicts(booking, state).some(reason => reason.includes('недоступен')));
   assert.equal(state.bookings.length, 1);
 });
-test('подбор кандидатов соблюдает направления и не ограничивается воронками', () => {
+test('подбор кандидатов соблюдает направления и разрешённые воронки', () => {
   const state = createDemoState(); state.bookings = [];
   assert.equal(findSlot(draft({ route: 'Минск', dealId: '90005' }), state).masterId, 'm3');
-  assert.deepEqual(findSlot(draft({ route: 'Минск', dealId: '90006' }), state).masterIds, ['m3','m4']);
-  assert.deepEqual(findSlot(draft({ route: 'Минск', dealId: '90005' }), state).masterIds, ['m3','m4']);
+  assert.deepEqual(findSlot(draft({ route: 'Минск', dealId: '90006' }), state).masterIds, ['m4']);
+  assert.deepEqual(findSlot(draft({ route: 'Минск', dealId: '90005' }), state).masterIds, ['m3']);
   assert.equal(findSlot(draft({ route: 'Гродно' }), state).masterId, 'm5');
 });
 test('перенос исключает текущую запись, но учитывает чужие резервы', () => {
@@ -69,7 +69,7 @@ test('подбор возвращает кандидатов, явные сов�
   const state=createDemoState();state.bookings=[];
   const first=state.masters[0];state.masters=[first,{...structuredClone(first),id:'m2'}, {...structuredClone(first),id:'m3',funnels:['999']},{...structuredClone(first),id:'off',exceptions:{'2026-11-25':null}}];
   const input=draft({windowEnd:'15:00'}),slot=findSlot(input,state);
-  assert.deepEqual(slot.masterIds,['m1','m2','m3']);state.bookings.push({...input,...slot,id:'shared',status:'planned'});
+  assert.deepEqual(slot.masterIds,['m1','m2']);state.bookings.push({...input,...slot,id:'shared',status:'planned'});
   assert.ok(findSlot(input,state).error);assert.deepEqual(conflicts(state.bookings[0],state),[]);
   state.masters[1].directions=[];assert.ok(conflicts(state.bookings[0],state).some(r=>r.includes('недоступен')));
 });

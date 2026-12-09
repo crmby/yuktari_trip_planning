@@ -32,6 +32,8 @@ export function assignmentError(id,booking,state,ignoreId=booking.id){
   if(!shift || !Number.isFinite(start) || start<minutes(shift.start) || start+booking.duration>minutes(shift.end))return 'Мастер не работает в выбранное время.';
   if(!fits(start,booking.duration,blocks(state,id,booking.date,ignoreId)))return 'Мастер занят другим выездом с учётом времени на дорогу.';
   if(booking.route && master.routeOverrides?.[booking.date]?.length && !master.routeOverrides[booking.date].includes(booking.route))return 'У мастера на этот день назначено другое направление.';
+  const deal=state.deals?.find(deal=>deal.id===booking.dealId);
+  if(!eligible(master,booking,deal))return booking.route?'Мастер не подходит по направлению или воронке сделки.':'Мастер не входит в список резервных мастеров.';
   return null;
 }
 export function migrateMaster(master,groups=[],funnelIds=['6','0','8','10']) {
@@ -46,7 +48,10 @@ export function migrateMaster(master,groups=[],funnelIds=['6','0','8','10']) {
 export const masterIds = booking => Array.isArray(booking.masterIds) ? booking.masterIds : booking.masterId ? [booking.masterId] : [];
 export function routesFor(master) { return master.directions || []; }
 export function eligible(master,draft,deal) {
-  return master.active && !master.deletedAt && (!draft.route ? master.reserve===true : routesOnDate(master,draft.date).includes(draft.route));
+  if(!master.active || master.deletedAt)return false;
+  if(!draft.route)return master.reserve===true;
+  const funnel=deal?.funnel ?? draft.funnel;
+  return routesOnDate(master,draft.date).includes(draft.route) && funnel!==undefined && funnel!==null && (master.funnels || []).map(String).includes(String(funnel));
 }
 function blocks(state, masterId, date, ignoreId) {
   return [...state.bookings,...(state.reservations || [])].filter(b => b.id !== ignoreId && b.bookingId !== ignoreId && masterIds(b).includes(masterId) && b.date === date && b.status !== 'cancelled');
@@ -81,7 +86,7 @@ export function findSlot(draft, state, ignoreId = null, assignedIds = []) {
   const reservations=new Map(),byId=new Map(state.masters.map(m=>[m.id,m]));
   for(const booking of [...state.bookings,...(state.reservations || [])])if(booking.id!==ignoreId && booking.bookingId!==ignoreId && booking.date===draft.date && booking.status!=='cancelled')for(const id of masterIds(booking)){if(!reservations.has(id))reservations.set(id,[]);reservations.get(id).push(booking);}
   const candidates=state.masters.map(master=>({master,shift:shiftFor(master,draft.date),reserved:reservations.get(master.id) || []}))
-    .filter(({master,shift})=>shift && (assignedIds.length ? assignedIds.includes(master.id) && (!draft.route || !master.routeOverrides?.[draft.date]?.length || master.routeOverrides[draft.date].includes(draft.route)) : eligible(master,draft,deal)));
+    .filter(({master,shift})=>shift && eligible(master,draft,deal) && (!assignedIds.length || assignedIds.includes(master.id)));
   let best=null;
   const from=Math.ceil(minutes(draft.windowStart)/30)*30,to=minutes(draft.windowEnd);
   for(let start=from;start+draft.duration<=to;start+=30){
@@ -89,7 +94,7 @@ export function findSlot(draft, state, ignoreId = null, assignedIds = []) {
     const priority=available.filter(id=>draft.route && byId.get(id)?.routeOverrides?.[draft.date]?.includes(draft.route)).length;
     if(available.length && (!best || priority>best.priority || (priority===best.priority && available.length>best.masterIds.length)))best={masterIds:available,masterId:available[0],actualStart:time(start),priority};
   }
-  if(!best)return {error:'Не нашлось подходящих свободных мастеров. Проверьте график, направление и резервных мастеров.'};
+  if(!best)return {error:'Не нашлось подходящих свободных мастеров. Проверьте график, направление, воронку и резервных мастеров.'};
   best.dayRouteMasterIds=best.masterIds.filter(id=>draft.route && byId.get(id)?.routeOverrides?.[draft.date]?.includes(draft.route));
   best.settingsMasterIds=best.masterIds.filter(id=>!best.dayRouteMasterIds.includes(id));
   delete best.priority;

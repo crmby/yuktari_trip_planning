@@ -20,7 +20,7 @@ function recordFromDeal(deal, old) {
   const from = minutes(deal.windowStart);
   const values = old.syncState === 'pending' ? {...deal,...old} : deal;
   return {
-    id: old.id, source:'application', dealId: deal.id, date: old.date,
+    id: old.id, source:'application', dealId: deal.id, date: old.date,funnel:String(deal.funnel),
     address: values.address, apartment: values.apartment, route: values.route, years: values.years,
     windowStart: values.windowStart, windowEnd: values.windowEnd, duration: values.duration, comment: values.comment,
     position: old?.position || (Number.isFinite(from) ? time(Math.max(540, Math.min(1050, Math.floor(from / 30) * 30))) : ''),
@@ -47,6 +47,17 @@ export function createPlanningService({ crm, store, managerIds = [], appUrl, wia
   const canManage = context => context.isAdmin || context.appAccess?.role==='admin';
   const permissions=async context=>accessFor(context,await store.read());
   const planningState=state=>wialon?.enabled===false?{...state,reservations:[]}:state;
+  async function rememberFunnels(deals){
+    if(!wialon?.enabled)return;
+    const byId=new Map(deals.map(deal=>[deal.id,String(deal.funnel)]));
+    await store.transaction(async(state,persist)=>{
+      let changed=false;
+      for(const booking of state.bookings)if(byId.has(booking.dealId) && booking.funnel!==byId.get(booking.dealId)){
+        booking.funnel=byId.get(booking.dealId);changed=true;
+      }
+      if(changed){wialon.invalidate(state);await persist(state);}
+    });
+  }
   async function authorize(context,path){
     const access=await permissions(context);
     if(path==='/api/bootstrap')return {...context,appAccess:access};
@@ -72,7 +83,7 @@ export function createPlanningService({ crm, store, managerIds = [], appUrl, wia
   }
   async function deal(id, context) {
     await wialon?.pull().catch(()=>{}); // CRM remains readable; writes still require a fresh Wialon read.
-    const item = await crm.getDeal(id, context);let saved = await store.read();
+    const item = await crm.getDeal(id, context);await rememberFunnels([item]);let saved = await store.read();
     const operations = saved.operations.filter(op=>op.dealId===item.id && op.userId===context.id && op.status!=='done');
     const confirmed=operations.filter(op=>item.contactId===op.contactId && matches(item,op.draft));
     if(confirmed.length)saved=await store.transaction(async(state,persist)=>{
@@ -97,6 +108,7 @@ export function createPlanningService({ crm, store, managerIds = [], appUrl, wia
     // The local booking date is authoritative. CRM is read only for these IDs
     // and current access; changing a CRM service date never creates/moves a trip.
     const {routes:routeOptions,...page}=await crm.getDealsByIds(selected.map(booking=>booking.dealId),context);
+    await rememberFunnels(page.deals);if(wialon?.enabled)saved=await store.read();
     const next=scheduled.length>DEAL_PAGE_SIZE?'0:'+selected.at(-1).dealId:null;
     const confirmed=saved.operations.filter(op=>op.userId===context.id && op.status!=='done' && page.deals.some(deal=>deal.id===op.dealId && deal.contactId===op.contactId && matches(deal,op.draft)));
     if(confirmed.length)saved=await store.transaction(async(state,persist)=>{
@@ -133,6 +145,7 @@ export function createPlanningService({ crm, store, managerIds = [], appUrl, wia
       if(cancelling && !old)throw new AppError(404,'BOOKING_NOT_FOUND','Выезд не найден.');
       if (cancelling) draft = cleanDraft({ ...current, dealId: current.id, date: old.date });
       // Recheck after slow CRM reads, immediately before admitting a reservation.
+      draft.funnel=String(current.funnel);
       if(!cancelling)await wialon?.refreshState(state,persist);
       const planning = { ...planningState(state), mode: 'bitrix', deals: [current], routeOptions: meta.routes };
       const error = validateDraft(draft, planning); if (!cancelling && error) throw new AppError(400, 'INVALID_BOOKING', error);
@@ -276,6 +289,7 @@ export function createPlanningService({ crm, store, managerIds = [], appUrl, wia
       const current=await crm.getDeal(booking.dealId,context,{includeProducts:false}),meta=await crm.metadata(context);
       if(booking.syncState==='pending')throw new AppError(409,'CRM_RECONCILIATION_REQUIRED','Дождитесь подтверждения сохранения выезда.');
       const masterId=String(input.masterId || '');
+      booking.funnel=String(current.funnel);
       await wialon?.refreshState(state,persist);
       if(masterId){const issue=assignmentError(masterId,booking,planningState(state));if(issue)throw new AppError(409,'MASTER_UNAVAILABLE',issue);}
       booking.masterIds=masterId?[masterId]:[];booking.masterId=masterId;booking.manualAssignment=Boolean(masterId);booking.assignmentSource='application';

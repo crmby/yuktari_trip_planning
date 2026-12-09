@@ -166,11 +166,23 @@ test('назначение скрывает кандидатов, снятие �
  await assert.rejects(assign('m1'),{code:'MASTER_UNAVAILABLE'});
 });
 
-test('из формы сохраняется выбранный рабочий мастер вне обычных направлений и воронок',async t=>{
+test('из формы нельзя назначить мастера вне направления или воронки',async t=>{
  const f=await setup(t);await f.store.transaction(async(s,p)=>{s.masters[0].directions=['82'];s.masters[0].funnels=[];await p(s);});
+ await assert.rejects(f.service.save({...await input(f),assignedMasterId:'m1'},context),{code:'NO_CAPACITY'});
+ assert.equal(f.writes.length,0);
+});
+test('воронка для подбора берётся из CRM, подмена в форме не разрешает мастера юрлиц',async t=>{
+ const f=await setup(t);await f.store.transaction(async(s,p)=>{s.masters[0].funnels=['6'];await p(s);});
+ const request=await input(f);request.draft.funnel='6';
+ await assert.rejects(f.service.save(request,context),{code:'NO_CAPACITY'});assert.equal(f.writes.length,0);
+ await f.store.transaction(async(s,p)=>{s.masters[0].funnels=['0'];await p(s);});
  const saved=await f.service.save({...await input(f),assignedMasterId:'m1'},context);
- assert.deepEqual(saved.booking.masterIds,['m1']);assert.equal(saved.booking.manualAssignment,true);
- const audit=(await f.store.read()).audit.at(-1);assert.equal(audit.userId,context.id);assert.equal(audit.userName,context.name);assert.deepEqual(audit.masterIds,['m1']);
+ assert.deepEqual(saved.booking.masterIds,['m1']);assert.equal((await f.store.read()).bookings[0].funnel,'0');
+});
+test('при отсутствии направления сервер разрешает резервного мастера независимо от воронки',async t=>{
+ const f=await setup(t);await f.store.transaction(async(s,p)=>{s.masters[0].funnels=['6'];s.masters[0].directions=[];s.masters[0].reserve=true;await p(s);});
+ const request=await input(f);request.draft.route='';
+ const saved=await f.service.save({...request,assignedMasterId:'m1'},context);assert.deepEqual(saved.booking.masterIds,['m1']);
 });
 
 test('заполненная дата CRM больше не создаёт строку и не вызывает чтение сделок пустого дня',async t=>{
@@ -214,11 +226,13 @@ test('8/10/11: графики и маршруты дат сохраняются,
  await assert.rejects(f.service.settings({revision:state.revision,masters:[{...state.masters[0],scheduleRules:[{mode:'2/2',startDate:'2026-11-25',start:'18:00',end:'09:00'}]}]},context),{code:'INVALID_SCHEDULE'});
 });
 
-test('1/4: назначение из любых обходит только маршрут и воронку, отмена из листа подтверждает освобождение',async t=>{
+test('1/4: назначение проверяет маршрут и воронку, отмена из листа подтверждает освобождение',async t=>{
  const f=await setup(t);await f.store.transaction(async(s,p)=>{s.masters.push({...structuredClone(s.masters[0]),id:'other',bitrixUserId:'9',directions:['82'],funnels:['8']});await p(s);});
  const a=await f.service.save(await input(f),context),b=await f.service.save(await input(f,'102'),context);
  assert.deepEqual(a.booking.candidateIds,['m1']);
  const assign=(id,masterId)=>f.store.read().then(s=>f.service.assignMaster(id,{masterId,revision:s.revision},context));
+ await assert.rejects(assign(a.booking.id,'other'),{code:'MASTER_UNAVAILABLE'});
+ await f.store.transaction(async(s,p)=>{const m=s.masters.find(m=>m.id==='other');m.directions=['81'];m.funnels=['0'];await p(s);});
  await assign(a.booking.id,'other');await assert.rejects(assign(b.booking.id,'other'),{code:'MASTER_UNAVAILABLE'});
  await f.service.cancelBooking(a.booking.id,{operationId:randomUUID()},context);
  assert.equal((await assign(b.booking.id,'other')).booking.masterId,'other');

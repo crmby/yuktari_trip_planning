@@ -10,6 +10,7 @@ export function createWialonIntegration({config={},store,portal,client=createWia
   function show(booking,job){booking.wialon={status:job.status,orderId:job.orderId || '',message:job.message || ''};}
   function capture(state,booking,deal){
     if(!enabled)return;
+    booking.funnel=String(deal.funnel ?? booking.funnel ?? '');
     state.wialonJobs ||= [];
     let job=state.wialonJobs.find(j=>j.id===booking.id);
     if(booking.status==='cancelled' && !job)return;
@@ -163,7 +164,15 @@ export function createWialonIntegration({config={},store,portal,client=createWia
     if(exporting)return exporting;
     exporting=(async()=>{
       configured();
-      const jobs=(await store.read()).wialonJobs || [];
+      let saved=await store.read();
+      if(saved.wialonSelectionPolicy!=='funnels-v1'){
+        await store.transaction(async(state,persist)=>{
+          if(state.wialonSelectionPolicy==='funnels-v1')return;
+          state.wialonSelectionPolicy='funnels-v1';invalidate(state);await persist(state);
+        });
+        saved=await store.read();
+      }
+      const jobs=saved.wialonJobs || [];
       const pending=jobs.filter(j=>['queued','sending','uncertain'].includes(j.status));
       if(!pending.length)return;
       const units=await client.units();
@@ -174,7 +183,7 @@ export function createWialonIntegration({config={},store,portal,client=createWia
   function kick(){if(enabled && !stopped)void flush();}
   function invalidate(state){
     if(!enabled)return;
-    for(const job of state.wialonJobs || [])if(job.status==='sent' && !job.cancel){
+    for(const job of state.wialonJobs || [])if((job.status==='sent' || job.status==='blocked' && job.code==='WIALON_NO_CANDIDATES') && !job.cancel){
       job.version++;job.status='queued';job.message='Обновляем доступных мастеров Wialon.';
       const booking=state.bookings.find(b=>b.id===job.id);if(booking)show(booking,job);
     }

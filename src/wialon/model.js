@@ -15,7 +15,8 @@ export function coordinates(addressValue) {
 // App dates are fixed in Minsk (UTC+3); never use the host machine timezone.
 export const unixTime=(date,clock)=>Date.parse(`${date}T${clock}:00+03:00`)/1000;
 export function candidates(booking,state) {
-  return state.masters.filter(master=>eligible(master,booking) && !assignmentError(master.id,booking,state));
+  const deal=state.deals?.find(deal=>deal.id===booking.dealId);
+  return state.masters.filter(master=>eligible(master,booking,deal) && !assignmentError(master.id,booking,state));
 }
 export function mappedUnits(masters,state) {
   if (!masters.length) throw new WialonError('WIALON_NO_CANDIDATES','Сейчас нет подходящих свободных мастеров.');
@@ -55,7 +56,7 @@ export function remoteAssignment(order,booking,state) {
   const actualStart=local.slice(11,16),next={...booking,actualStart};
   if(local.slice(0,10)!==booking.date || planned%60!==0 || minutes(actualStart)<minutes(booking.windowStart) || minutes(actualStart)+booking.duration>minutes(booking.windowEnd)) throw new WialonError('WIALON_TIME_CONFLICT','Время Wialon выходит за согласованное окно или дату выезда.');
   const master=masters[0],issue=assignmentError(master.id,next,state);
-  if (!eligible(master,next) || issue) throw new WialonError('WIALON_MASTER_UNAVAILABLE',issue || 'Мастер не подходит по направлению или резерву на эту дату.');
+  if (!eligible(master,next,state.deals?.find(deal=>deal.id===booking.dealId)) || issue) throw new WialonError('WIALON_MASTER_UNAVAILABLE',issue || 'Мастер не подходит по направлению, воронке или резерву на эту дату.');
   return {masterId:master.id,actualStart};
 }
 export function candidateFields(booking,state) {

@@ -1,0 +1,54 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {createDemoState,eligible,findSlot,assignmentOptions,assignmentError} from '../public/js/planner.js';
+import {candidates,remoteAssignment,unixTime} from '../src/wialon/model.js';
+
+function setup(){
+  const state=createDemoState();state.bookings=[];
+  const base=state.masters[0];
+  state.masters=[
+    {...structuredClone(base),id:'legal',funnels:['6'],directions:['Светлогорск']},
+    {...structuredClone(base),id:'physical',funnels:['0'],directions:['Светлогорск']},
+    {...structuredClone(base),id:'daily',funnels:[0],directions:['Минск'],routeOverrides:{'2026-12-09':['Светлогорск']}},
+    {...structuredClone(base),id:'other-day',funnels:['0'],directions:['Светлогорск'],routeOverrides:{'2026-12-09':['Минск']}},
+    {...structuredClone(base),id:'off',funnels:['0'],directions:['Светлогорск'],exceptions:{'2026-12-09':null}},
+    {...structuredClone(base),id:'empty',funnels:[],directions:['Светлогорск']},
+  ];
+  const deal={...state.deals[0],id:'test',funnel:0};state.deals=[deal];
+  const draft={dealId:'test',funnel:'0',date:'2026-12-09',route:'Светлогорск',position:'09:00',actualStart:'09:00',windowStart:'09:00',windowEnd:'09:30',duration:30,address:'Адрес',years:'',lat:'',lon:''};
+  return {state,deal,draft};
+}
+test('физлица ID 0: график, маршрут дня вместо настроек и воронка одинаковы во всех списках',()=>{
+  const {state,draft}=setup();
+  assert.deepEqual(findSlot(draft,state).masterIds,['daily','physical']);
+  assert.deepEqual(assignmentOptions(draft,state).map(m=>m.id),['physical','daily']);
+  assert.deepEqual(candidates(draft,state).map(m=>m.id),['physical','daily']);
+  assert.deepEqual(findSlot(draft,state).dayRouteMasterIds,['daily']);
+  assert.match(assignmentError('legal',draft,state),/воронке/);
+  assert.ok(findSlot(draft,state,null,['legal']).error);
+  assert.ok(findSlot(draft,state,null,['other-day']).error);
+  state.masters.find(m=>m.id==='daily').funnels=['6'];assert.deepEqual(findSlot(draft,state).masterIds,['physical']);
+});
+test('пустой список воронок не разрешает все; актуальная сделка приоритетнее старого значения выезда',()=>{
+  const {state,deal,draft}=setup();deal.funnel='6';
+  assert.deepEqual(findSlot(draft,state).masterIds,['legal']);
+  assert.deepEqual(candidates(draft,state).map(m=>m.id),['legal']);
+  assert.equal(eligible(state.masters.find(m=>m.id==='empty'),draft,deal),false);
+  assert.equal(eligible(state.masters[0],{...draft,funnel:undefined}),false);
+});
+test('без направления: только резерв, график и занятость; воронка и личные направления не ограничивают',()=>{
+  const {state,draft}=setup();draft.route='';
+  state.masters.forEach(m=>{m.reserve=['legal','off','empty'].includes(m.id);});
+  state.masters.find(m=>m.id==='empty').directions=[];
+  assert.deepEqual(findSlot(draft,state).masterIds,['empty','legal']);
+  assert.deepEqual(assignmentOptions(draft,state).map(m=>m.id),['legal','empty']);
+  assert.deepEqual(candidates(draft,state).map(m=>m.id),['legal','empty']);
+  state.bookings=[{...draft,id:'busy',masterIds:['legal'],status:'planned'}];
+  assert.deepEqual(findSlot(draft,state).masterIds,['empty']);
+});
+test('возврат Wialon проверяет воронку, а для заявки без направления допускает рабочий резерв',()=>{
+  const {state,draft}=setup();state.masters[0].wialon='101';state.masters[0].reserve=true;
+  const order={u:101,p:{r:{vt:unixTime(draft.date,'09:00')}}};
+  assert.throws(()=>remoteAssignment(order,draft,state),{code:'WIALON_MASTER_UNAVAILABLE'});
+  assert.equal(remoteAssignment(order,{...draft,route:''},state).masterId,'legal');
+});

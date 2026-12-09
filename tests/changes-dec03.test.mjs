@@ -31,23 +31,23 @@ test('11: при выборе времени первыми учитываютс
  s.masters=[{...structuredClone(m),id:'daily',routeOverrides:{'2026-12-03':['Светлогорск']},exceptions:{'2026-12-03':{start:'10:00',end:'11:00'}}},...['a','b'].map(id=>({...structuredClone(m),id,exceptions:{'2026-12-03':{start:'09:00',end:'10:00'}}}))];
  const slot=findSlot({...draft(),windowEnd:'11:00'},s);assert.equal(slot.actualStart,'10:00');assert.deepEqual(slot.dayRouteMasterIds,['daily']);
 });
-test('1: назначение неподходящего по направлению допустимо, выходной и занятость запрещены',()=>{
+test('1: назначение проверяет направление, выходной и занятость',()=>{
  const s=createDemoState();s.bookings=[];const b={...draft(),id:'booking',actualStart:'09:00'};
  assert.equal(assignmentStatus({...b,masterIds:[]}), 'waiting');assert.equal(assignmentStatus({...b,masterIds:['m3']}),'assigned');
- assert.equal(assignmentError('m3',b,s),null);
+ assert.match(assignmentError('m3',b,s),/направлению или воронке/);s.masters[2].directions=['Светлогорск'];
  s.masters[2].exceptions[b.date]=null;assert.match(assignmentError('m3',b,s),/не работает/);delete s.masters[2].exceptions[b.date];
  s.bookings=[{...b,id:'other',masterIds:['m3'],status:'planned'}];assert.match(assignmentError('m3',b,s),/занят/);
 });
 
-test('список назначения игнорирует воронки и обычные направления, но соблюдает маршрут даты, график и резерв',()=>{
+test('список назначения соблюдает воронку, направления настроек и дня, график и резерв',()=>{
  const s=createDemoState();s.bookings=[];const b={...draft(),id:'booking',actualStart:'09:00'};
- s.masters.forEach(m=>{m.funnels=[];m.directions=['Минск'];});
+ s.masters.forEach(m=>{m.funnels=['1'];m.directions=['Светлогорск'];});
  s.masters[0].routeOverrides={[b.date]:['Минск']};s.masters[1].exceptions[b.date]=null;
- s.bookings=[{...b,id:'other',masterIds:['m3'],status:'planned'}];
- assert.deepEqual(assignmentOptions(b,s).map(m=>m.id),['m4','m5']);
+ s.masters[4].funnels=['0'];s.bookings=[{...b,id:'other',masterIds:['m3'],status:'planned'}];
+ assert.deepEqual(assignmentOptions(b,s).map(m=>m.id),['m4']);
  assert.match(assignmentError('m1',b,s),/другое направление/);
- s.bookings[0].masterIds=[];assert.ok(assignmentOptions(b,s).some(m=>m.id==='m3'));
- assert.ok(findSlot(b,s).error);
+ s.bookings[0].masterIds=[];assert.deepEqual(assignmentOptions(b,s).map(m=>m.id),['m3','m4']);
+ assert.deepEqual(findSlot(b,s).masterIds,['m3','m4']);
  assert.deepEqual(findSlot(b,s,null,['m4']).masterIds,['m4']);
- assert.ok(findSlot(b,s,null,['m1']).error);assert.ok(findSlot(b,s,null,['m2']).error);
+ assert.ok(findSlot(b,s,null,['m5']).error);assert.ok(findSlot(b,s,null,['m1']).error);assert.ok(findSlot(b,s,null,['m2']).error);
 });

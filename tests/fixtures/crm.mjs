@@ -35,6 +35,7 @@ export function fixture() {
         if(filter.stageSemanticId && filter.stageSemanticId!==d.stageSemanticId)return false;
         if(filter.title?.$contains && !d.title.toLowerCase().includes(filter.title.$contains.toLowerCase()))return false;
         if(typeof filter.id==='number' && Number(d.id)!==filter.id)return false;
+        if(filter.id?.$in && !filter.id.$in.includes(Number(d.id)))return false;
         if(filter.id?.$gt && Number(d.id)<=filter.id.$gt)return false;
         const day=filter[dealKeys.date];
         if(day && typeof day==='object')return new Date(d[dealKeys.date])>=new Date(day.$gte) && new Date(d[dealKeys.date])<=new Date(day.$lte);

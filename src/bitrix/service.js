@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { AppError, requireId } from './errors.js';
 import { findSlot, validateDraft, minutes, time, validDate, masterIds, migrateMaster,assignmentError } from '../../public/js/planner.js';
-import { PLANNING_FUNNEL_IDS } from './fields.js';
 import { accessFor,accessRows,requireSection,requireAdmin,MASTER_SECTIONS } from './access.js';
+import { DEAL_PAGE_SIZE } from './crm.js';
 
 const properties = ['address', 'apartment', 'route', 'date', 'windowStart', 'windowEnd', 'duration', 'comment', 'years'];
 function cleanDraft(input) {
@@ -16,24 +16,23 @@ function matches(deal, draft) {
   return properties.every(key => key === 'duration' ? Number(deal[key]) === Number(draft[key]) : key === 'years' && draft[key] !== '' && Number.isFinite(Number(draft[key])) ? Number(deal[key]) === Number(draft[key]) : String(deal[key] ?? '') === String(draft[key] ?? ''));
 }
 function recordFromDeal(deal, old) {
-  if (!deal.date && old?.status !== 'cancelled' && old?.syncState !== 'pending') return null;
+  if (!old) return null;
   const from = minutes(deal.windowStart);
-  const values = old?.syncState === 'pending' ? {...deal,...old} : deal;
+  const values = old.syncState === 'pending' ? {...deal,...old} : deal;
   return {
-    id: old?.id || `crm-${deal.id}`, source:old?'application':'crm', dealId: deal.id, date: values.date || old?.date,
+    id: old.id, source:'application', dealId: deal.id, date: old.date,
     address: values.address, apartment: values.apartment, route: values.route, years: values.years,
     windowStart: values.windowStart, windowEnd: values.windowEnd, duration: values.duration, comment: values.comment,
     position: old?.position || (Number.isFinite(from) ? time(Math.max(540, Math.min(1050, Math.floor(from / 30) * 30))) : ''),
     actualStart: old?.actualStart || deal.windowStart || '', masterId: old?.masterId || '',
-    masterIds:old ? masterIds(old) : [],
+    masterIds:masterIds(old),
     candidateIds:old?.candidateIds || [],dayRouteMasterIds:old?.dayRouteMasterIds || [],settingsMasterIds:old?.settingsMasterIds || [],
     manualAssignment:old?.manualAssignment===true,
     status: old?.status === 'cancelled' ? 'cancelled' : deal.completion === 'Выполнен' ? 'done' : 'planned',
     syncState: old?.syncState || 'synced', special: false, city: '', region: '', district: '', lat: '', lon: '',
   };
 }
-function visibleRecord(deal,saved){
-  const old=saved.bookings.find(b=>b.dealId===deal.id);
+function visibleRecord(deal,saved,old=saved.bookings.find(b=>b.dealId===deal.id)){
   const changedContact=old?.syncState==='pending' && saved.operations.some(op=>op.dealId===deal.id && op.status!=='done' && op.contactId!==deal.contactId);
   return recordFromDeal(deal,changedContact ? {...old,syncState:'blocked'} : old);
 }
@@ -83,26 +82,23 @@ export function createPlanningService({ crm, store, managerIds = [], appUrl }) {
   }
   async function calendar(date, cursor, context) {
     if (!validDate(date) || (cursor && !/^\d{1,2}:[1-9]?\d{0,14}$/.test(cursor))) throw new AppError(400, 'INVALID_CALENDAR_QUERY', 'Некорректная дата или страница календаря.');
-    let saved = await store.read();let page;
-    try{page=await crm.calendar(date,cursor,context);}
-    catch(error){
-      if(error.code!=='UNKNOWN_FILTER_FIELD')throw error;
-      page={deals:[],next:null,partial:true,warning:error.message};
-    }
-    // A durable reservation must also be visible when its UF date was not yet
-    // confirmed by CRM. Recheck access before exposing any stored trip.
-    if(!cursor || page.partial)for(const booking of saved.bookings.filter(b=>b.date===date && (page.partial || b.syncState==='pending') && !page.deals.some(d=>d.id===b.dealId))){
-      try{const current=await crm.getDeal(booking.dealId,context);if(PLANNING_FUNNEL_IDS.includes(current.funnel) && (current.date===date || booking.syncState==='pending'))page.deals.push(current);}
-      catch(error){if(![403,404].includes(error.status))throw error;}
-    }
+    let saved = await store.read();
+    const after=Number(cursor?.split(':')[1] || 0);
+    const scheduled=saved.bookings.filter(booking=>booking.date===date && Number(booking.dealId)>after).sort((a,b)=>Number(a.dealId)-Number(b.dealId));
+    const selected=scheduled.slice(0,DEAL_PAGE_SIZE);
+    if(!selected.length)return {deals:[],bookings:[],next:null,unavailable:0,revision:saved.revision};
+    // The local booking date is authoritative. CRM is read only for these IDs
+    // and current access; changing a CRM service date never creates/moves a trip.
+    const {routes:routeOptions,...page}=await crm.getDealsByIds(selected.map(booking=>booking.dealId),context);
+    const next=scheduled.length>DEAL_PAGE_SIZE?'0:'+selected.at(-1).dealId:null;
     const confirmed=saved.operations.filter(op=>op.userId===context.id && op.status!=='done' && page.deals.some(deal=>deal.id===op.dealId && deal.contactId===op.contactId && matches(deal,op.draft)));
     if(confirmed.length)saved=await store.transaction(async(state,persist)=>{
       let changed=false;
       for(const row of confirmed){const op=state.operations.find(op=>op.id===row.id && op.status!=='done');if(!op)continue;op.status='done';const booking=state.bookings.find(b=>b.dealId===op.dealId);if(booking){booking.syncState='synced';if(op.cancel)booking.status='cancelled';}changed=true;}
       if(changed)await persist(state);return state;
     });
-    const meta=await crm.metadata(context);
-    return { ...page, bookings: page.deals.map(d => recalculateCandidates(visibleRecord(d,saved),d,{...saved,routeOptions:meta.routes})).filter(Boolean), revision: saved.revision };
+    const byDeal=new Map(saved.bookings.map(booking=>[booking.dealId,booking]));
+    return { ...page,next,bookings:page.deals.map(deal=>recalculateCandidates(visibleRecord(deal,saved,byDeal.get(deal.id)),deal,{...saved,routeOptions})).filter(Boolean),revision:saved.revision };
   }
   async function save(input, context) {
     requireSection(await permissions(context),input.cancel?'sheet':'booking');
@@ -125,7 +121,8 @@ export function createPlanningService({ crm, store, managerIds = [], appUrl }) {
       if (!input.expectedRevision || current.revision !== input.expectedRevision) throw new AppError(409, 'CRM_CHANGED', 'Контакт или сделка изменены после открытия формы. Загрузите актуальные данные и повторите сохранение.');
       if (state.bookings.some(b => b.dealId === draft.dealId && b.syncState === 'pending')) throw new AppError(409, 'CRM_RECONCILIATION_REQUIRED', 'По этой сделке есть незавершённая синхронизация. Проверьте результат предыдущей операции.');
       const old = state.bookings.find(b => b.dealId === draft.dealId);
-      if (cancelling) draft = cleanDraft({ ...current, dealId: current.id });
+      if(cancelling && !old)throw new AppError(404,'BOOKING_NOT_FOUND','Выезд не найден.');
+      if (cancelling) draft = cleanDraft({ ...current, dealId: current.id, date: old.date });
       const planning = { ...state, mode: 'bitrix', deals: [current], routeOptions: meta.routes };
       const error = validateDraft(draft, planning); if (!cancelling && error) throw new AppError(400, 'INVALID_BOOKING', error);
       const selected=input.assignedMasterId===undefined ? masterIds(old || {}) : input.assignedMasterId ? [String(input.assignedMasterId)] : [];
@@ -252,13 +249,9 @@ export function createPlanningService({ crm, store, managerIds = [], appUrl }) {
     return store.transaction(async(state,persist)=>{
       requireSection(accessFor(context,state),'sheet','booking');
       if(input.revision!==state.revision)throw new AppError(409,'STATE_CHANGED','Выезды изменились. Обновите маршрутный лист.');
-      let booking=state.bookings.find(b=>b.id===id);
-      if(!booking && /^crm-[1-9]\d*$/.test(id)){
-        const current=await crm.getDeal(id.slice(4),context);booking=recordFromDeal(current,null);
-        if(booking)state.bookings.push(booking);
-      }
+      const booking=state.bookings.find(b=>b.id===id);
       if(!booking || booking.status==='cancelled')throw new AppError(404,'BOOKING_NOT_FOUND','Активный выезд не найден.');
-      const current=await crm.getDeal(booking.dealId,context),meta=await crm.metadata(context);
+      const current=await crm.getDeal(booking.dealId,context,{includeProducts:false}),meta=await crm.metadata(context);
       if(booking.syncState==='pending')throw new AppError(409,'CRM_RECONCILIATION_REQUIRED','Дождитесь подтверждения сохранения выезда.');
       const masterId=String(input.masterId || '');
       if(masterId){const issue=assignmentError(masterId,booking,state);if(issue)throw new AppError(409,'MASTER_UNAVAILABLE',issue);}
@@ -270,10 +263,9 @@ export function createPlanningService({ crm, store, managerIds = [], appUrl }) {
   }
   async function cancelBooking(id,input,context){
     requireSection(await permissions(context),'sheet');
-    const saved=await store.read();let booking=saved.bookings.find(b=>b.id===id);
-    if(!booking && /^crm-[1-9]\d*$/.test(id))booking=recordFromDeal(await crm.getDeal(id.slice(4),context),null);
+    const saved=await store.read(),booking=saved.bookings.find(b=>b.id===id);
     if(!booking)throw new AppError(404,'BOOKING_NOT_FOUND','Выезд не найден.');
-    const deal=await crm.getDeal(booking.dealId,context);
+    const deal=await crm.getDeal(booking.dealId,context,{includeProducts:false});
     return save({operationId:input.operationId,expectedRevision:deal.revision,draft:{...deal,dealId:deal.id},cancel:true},context);
   }
   async function deleteMaster(id,input,context){
@@ -331,7 +323,7 @@ export function createPlanningService({ crm, store, managerIds = [], appUrl }) {
   async function pending(id, context) {
     const saved = await store.read(), operation = saved.operations.find(op => op.id === id && op.userId === context.id && op.status !== 'done');
     if (!operation) throw new AppError(404, 'OPERATION_NOT_FOUND', 'Незавершённая операция не найдена.');
-    const current=await crm.getDeal(operation.dealId, context); // Recheck current CRM access before returning the private draft.
+    const current=await crm.getDeal(operation.dealId, context,{includeProducts:false}); // Recheck current CRM access before returning the private draft.
     if(current.contactId!==operation.contactId)throw new AppError(409,'CRM_CHANGED','Контакт сделки изменён. Загрузите актуальные данные.');
     return { draft:operation.draft, cancel:operation.cancel };
   }

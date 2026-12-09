@@ -27,6 +27,72 @@ async function input(f,id='101') {
   return {operationId:randomUUID(),expectedRevision:deal.revision,draft:{...deal,dealId:id,date:'2026-11-25',windowStart:'09:00',windowEnd:'10:00',duration:60,route:'81',address:'Новый адрес',apartment:'25',years:'4',comment:'Позвонить перед приездом'}};
 }
 
+test('дата ручного выезда не меняется и выезд не исчезает после изменения или очистки даты в CRM',async t=>{
+ const f=await setup(t),saved=await f.service.save({...await input(f),assignedMasterId:'m1'},context);
+ const before=await f.store.read(),writes=f.writes.length;
+ for(const date of ['2026-11-27','']){
+  f.deals.get('101')[f.dealKeys.date]=date;
+  const page=await f.service.calendar('2026-11-25',null,context);assert.equal(page.bookings[0].id,saved.booking.id);assert.equal(page.bookings[0].date,'2026-11-25');assert.deepEqual(page.bookings[0].masterIds,['m1']);
+  const detail=await f.service.deal('101',context);assert.equal(detail.booking.date,'2026-11-25');assert.equal(detail.deal.date,date);
+  assert.deepEqual((await f.service.calendar('2026-11-27',null,context)).bookings,[]);
+ }
+ assert.deepEqual(await f.store.read(),before);assert.equal(f.writes.length,writes);
+});
+
+test('только явное сохранение переносит выезд; отменённый выезд не возвращается из CRM',async t=>{
+ const f=await setup(t),saved=await f.service.save(await input(f),context);
+ const request=await input(f);request.draft.date='2026-11-27';await f.service.save(request,context);
+ assert.deepEqual((await f.service.calendar('2026-11-25',null,context)).bookings,[]);
+ assert.equal((await f.service.calendar('2026-11-27',null,context)).bookings[0].id,saved.booking.id);
+ f.deals.get('101')[f.dealKeys.date]='2026-11-30';
+ await f.service.cancelBooking(saved.booking.id,{operationId:randomUUID()},context);
+ f.deals.get('101')[f.dealKeys.date]='2026-11-30';
+ assert.equal((await f.service.calendar('2026-11-27',null,context)).bookings[0].status,'cancelled');
+ assert.deepEqual((await f.service.calendar('2026-11-30',null,context)).bookings,[]);
+});
+
+test('ранее сохранённые записи со старым crm-ID остаются доступны без повторного импорта',async t=>{
+ const f=await setup(t);await f.service.save(await input(f),context);
+ await f.store.transaction(async(state,persist)=>{state.bookings[0].id='crm-101';await persist(state);});
+ f.deals.get('101')[f.dealKeys.date]='2026-11-27';const writes=f.writes.length;
+ const assigned=await f.service.assignMaster('crm-101',{masterId:'m1',revision:(await f.store.read()).revision},context);
+ assert.equal(assigned.booking.date,'2026-11-25');assert.equal((await f.service.calendar('2026-11-25',null,context)).bookings[0].id,'crm-101');assert.equal(f.writes.length,writes);
+});
+
+test('страница двух выездов: один запрос карточек, один общий контакт, услуги только нужных сделок',async t=>{
+ const f=await setup(t);f.deals.get('102').contactId='201';
+ await f.service.save(await input(f),context);await f.service.save(await input(f,'102'),context);
+ f.deals.set('999',{...structuredClone(f.deals.get('101')),id:'999'});
+ const paths=[],crm=createCrm(async(path,options)=>{paths.push(path);return f.call(path,options);});
+ const service=createPlanningService({crm,store:f.store});await crm.metadata(context);paths.length=0;
+ const page=await service.calendar('2026-11-25',null,context);assert.equal(page.bookings.length,2);
+ assert.equal(paths.filter(p=>p.startsWith('/deals?')).length,1);assert.equal(paths.filter(p=>/^\/deals\/\d+$/.test(p)).length,0);
+ assert.equal(paths.filter(p=>p==='/contacts/201').length,1);assert.equal(paths.filter(p=>p.endsWith('/products')).length,2);assert.ok(!paths.some(p=>p.includes('/999')));
+ assert.equal(paths.length,4);
+});
+
+test('пагинация ручных выездов и скрытые CRM-записи не пропускают следующий доступный выезд',async t=>{
+ const f=await setup(t),draft=(await input(f)).draft;
+ for(let id=103;id<=123;id++)f.deals.set(String(id),{...structuredClone(f.deals.get('101')),id:String(id)});
+ await f.store.transaction(async(s,p)=>{s.bookings=[...f.deals.keys()].map(id=>({...draft,id:'b'+id,dealId:id,actualStart:'09:00',masterIds:[],status:'planned'}));await p(s);});
+ const crm=createCrm(async(path,options)=>{const response=await f.call(path,options);if(path.startsWith('/deals?'))response.data=response.data.filter(row=>row.id!=='105');return response;});
+ const service=createPlanningService({crm,store:f.store});let page=await service.calendar('2026-11-25',null,context);
+ assert.equal(page.bookings.length,19);assert.equal(page.next,'0:120');assert.equal(page.unavailable,1);
+ page=await service.calendar('2026-11-25',page.next,context);assert.deepEqual(page.bookings.map(b=>b.dealId),['121','122','123']);assert.equal(page.next,null);
+});
+
+test('назначение не загружает услуги, сохранение сохраняет прежнюю проверку данных и результата',async t=>{
+ const f=await setup(t),paths=[],crm=createCrm(async(path,options)=>{paths.push(path);return f.call(path,options);}),service=createPlanningService({crm,store:f.store});
+ const result=await service.save(await input(f),context);assert.equal(result.deal.products.length,2);assert.equal(paths.filter(p=>p.endsWith('/products')).length,2);
+ paths.length=0;await service.assignMaster(result.booking.id,{masterId:'m1',revision:(await f.store.read()).revision},context);
+ assert.ok(paths.some(p=>p==='/deals/101'));assert.equal(paths.filter(p=>p.endsWith('/products')).length,0);
+});
+
+test('отказ доступа к услугам перед сохранением по-прежнему запрещает запись CRM',async t=>{
+ const f=await setup(t),crm=createCrm(async(path,options)=>{if(path.endsWith('/products'))throw new AppError(403,'SCOPE_DENIED','test refusal');return f.call(path,options);});
+ const service=createPlanningService({crm,store:f.store});await assert.rejects(service.save(await input(f),context),{code:'SCOPE_DENIED'});assert.equal(f.writes.length,0);
+});
+
 test('таймаут товаров повторяется один раз; повторное чтение может восстановить услуги',async()=>{
  const f=fixture();let calls=0;
  const crm=createCrm(async(path,options)=>{if(path==='/deals/101/products' && ++calls===1)throw new AppError(502,'BITRIX_TIMEOUT','test timeout');return f.call(path,options);});
@@ -42,11 +108,11 @@ test('постоянный таймаут услуг одной сделки н�
  const f=fixture();for(const deal of f.deals.values())deal[f.dealKeys.date]='2026-12-09';
  let fail=true;const counts=new Map();
  const crm=createCrm(async(path,options)=>{if(path.endsWith('/products'))counts.set(path,(counts.get(path)||0)+1);if(fail && path==='/deals/101/products')throw new AppError(502,'BITRIX_TIMEOUT','test timeout');return f.call(path,options);});
- let page=await crm.calendar('2026-12-09',null,context);assert.equal(page.deals.length,2);
+ let page=await crm.getDealsByIds(['101','102'],context);assert.equal(page.deals.length,2);
  const a=page.deals.find(d=>d.id==='101'),b=page.deals.find(d=>d.id==='102');
  assert.equal(a.productsUnavailable,true);assert.equal(a.productsErrorCode,'BITRIX_TIMEOUT');assert.deepEqual(a.products,[]);assert.ok(a.address);assert.equal(b.products.length,2);
  assert.equal(counts.get('/deals/101/products'),2);assert.equal(counts.get('/deals/102/products'),1);
- fail=false;page=await crm.calendar('2026-12-09',null,context);assert.equal(page.deals[0].productsUnavailable,false);assert.equal(page.deals[0].products.length,2);assert.equal(f.writes.length,0);
+ fail=false;page=await crm.getDealsByIds(['101','102'],context);assert.equal(page.deals[0].productsUnavailable,false);assert.equal(page.deals[0].products.length,2);assert.equal(f.writes.length,0);
 });
 
 test('ошибки авторизации услуг и прерывание задачи не превращаются в пустые товары; сетевой сбой локализуется явно',async()=>{
@@ -107,10 +173,11 @@ test('из формы сохраняется выбранный рабочий �
  const audit=(await f.store.read()).audit.at(-1);assert.equal(audit.userId,context.id);assert.equal(audit.userName,context.name);assert.deepEqual(audit.masterIds,['m1']);
 });
 
-test('строка из заполненной даты CRM не означает создания или назначения мастера приложением',async t=>{
+test('заполненная дата CRM больше не создаёт строку и не вызывает чтение сделок пустого дня',async t=>{
  const f=await setup(t);f.deals.get('101')[f.dealKeys.date]='2026-11-25';f.contacts.get('201')[f.contactKeys.address]='';
- const before=await f.store.read(),page=await f.service.calendar('2026-11-25',null,context),row=page.bookings[0];
- assert.equal(row.id,'crm-101');assert.equal(row.source,'crm');assert.equal(row.position,'');assert.equal(row.actualStart,'');assert.equal(row.address,'');assert.deepEqual(row.masterIds,[]);assert.deepEqual(row.candidateIds,[]);
+ const before=await f.store.read();f.crm.getDealsByIds=async()=>{throw new Error('Empty day must not read CRM deals');};
+ const page=await f.service.calendar('2026-11-25',null,context);assert.deepEqual(page.bookings,[]);assert.deepEqual(page.deals,[]);
+ assert.equal((await f.service.deal('101',context)).booking,null);
  const after=await f.store.read();assert.deepEqual(after.bookings,before.bookings);assert.deepEqual(after.audit,before.audit);assert.equal(f.writes.length,0);
 });
 
@@ -168,11 +235,13 @@ test('4: потерянный ответ отмены подтверждаетс
  assert.equal(page.bookings[0].status,'cancelled');assert.equal(page.bookings[0].syncState,'synced');assert.equal(f.writes.length,writes);
 });
 
-test('1/4: существующий выезд CRM без локальной записи можно назначить и отменить',async t=>{
+test('выезд без ручного сохранения нельзя импортировать назначением или отменой',async t=>{
  const f=await setup(t);f.deals.get('101')[f.dealKeys.date]='2026-11-25';f.deals.get('101')[f.dealKeys.windowStart]='09:00';f.deals.get('101')[f.dealKeys.windowEnd]='10:00';
- const page=await f.service.calendar('2026-11-25',null,context),booking=page.bookings[0];assert.equal(booking.id,'crm-101');
- const assigned=await f.service.assignMaster(booking.id,{masterId:'m1',revision:(await f.store.read()).revision},context);assert.equal(assigned.booking.masterId,'m1');
- const cancelled=await f.service.cancelBooking(booking.id,{operationId:randomUUID()},context);assert.equal(cancelled.booking.status,'cancelled');
+ assert.deepEqual((await f.service.calendar('2026-11-25',null,context)).bookings,[]);
+ await assert.rejects(f.service.assignMaster('crm-101',{masterId:'m1',revision:(await f.store.read()).revision},context),{code:'BOOKING_NOT_FOUND'});
+ await assert.rejects(f.service.cancelBooking('crm-101',{operationId:randomUUID()},context),{code:'BOOKING_NOT_FOUND'});
+ await assert.rejects(f.service.save({...await input(f),cancel:true},context),{code:'BOOKING_NOT_FOUND'});
+ assert.equal(f.writes.length,0);assert.deepEqual((await f.store.read()).bookings,[]);
 });
 
 test('9: новых ручных мастеров добавить нельзя, существующие записи и история сохраняются',async t=>{
@@ -344,32 +413,34 @@ test('7: разрешены 30/60 минут, координаты адресн�
 test('календарь читает свежие поля из списка без отдельного get каждой сделки и переживает недоступный контакт',async()=>{
   const f=fixture(),requests=[];for(const d of f.deals.values())d[f.dealKeys.date]='2026-11-25';
   const crm=createCrm(async(path,options)=>{requests.push(path);if(path==='/contacts/202')throw new AppError(404,'ENTITY_NOT_FOUND','Нет контакта');return f.call(path,options);});
-  const page=await crm.calendar('2026-11-25',null,context);
+  const page=await crm.getDealsByIds(['101','102'],context);
   assert.deepEqual(page.deals.map(d=>d.id),['101']);assert.equal(page.unavailable,1);
   assert.equal(requests.filter(path=>/^\/deals\/\d+$/.test(path)).length,0);
 });
-test('календарь передаёт единый JSON-фильтр с точным UF-ключом и датой, без скобочных псевдополей',async()=>{
+test('страница запрашивает только точные ID ручных выездов, без фильтра даты CRM',async()=>{
   const f=fixture(),key=f.dealKeys.date,requests=[];
   f.deals.get('101')[key]='2026-11-25T23:30:00+03:00';f.deals.get('102')[key]='2026-11-26T09:00:00+03:00';
   const crm=createCrm(async(path,options)=>{
     if(path.startsWith('/deals?')){
       const params=new URL(path,'https://test.invalid').searchParams;
       assert.equal([...params.keys()].some(k=>k.startsWith('filter[')),false);
-      const filter=JSON.parse(params.get('filter'));assert.deepEqual(Object.keys(filter).sort(),['categoryId',key].sort());
-      assert.deepEqual(filter.categoryId.$in,[6,0,8,10]);assert.equal(filter[key].$gte,'2026-11-25T00:00:00+03:00');
+      const filter=JSON.parse(params.get('filter'));assert.deepEqual(Object.keys(filter).sort(),['categoryId','id']);
+      assert.deepEqual(filter.categoryId.$in,[6,0,8,10]);assert.deepEqual(filter.id.$in,[101]);assert.equal(filter[key],undefined);
       assert.equal(options.operationLabel,'calendar');requests.push(path);
     }
     const result=await f.call(path,options);if(path==='/deals/fields')result.data.fields[key].type='datetime';return result;
   });
-  assert.deepEqual((await crm.calendar('2026-11-25',null,context)).deals.map(d=>d.id),['101']);assert.equal(requests.length,1);
+  assert.deepEqual((await crm.getDealsByIds(['101'],context)).deals.map(d=>d.id),['101']);assert.equal(requests.length,1);
 });
 test('отказ фильтра CRM не скрывает сохранённый выезд; поля и права перечитываются по ID',async t=>{
   const f=await setup(t);await f.service.save(await input(f),context);const writes=f.writes.length;
   f.deals.get('101')[f.dealKeys.comment]='Актуальный комментарий';
-  f.crm.calendar=async()=>{throw new AppError(400,'UNKNOWN_FILTER_FIELD','Отклонён фильтр календаря');};
+  let denied=false;
+  const crm=createCrm(async(path,options)=>{if(path.startsWith('/deals?'))throw new AppError(400,'UNKNOWN_FILTER_FIELD','Отклонён фильтр');if(denied && path==='/deals/101')throw new AppError(403,'ACCESS_DENIED','Нет доступа');return f.call(path,options);});
+  f.crm.getDealsByIds=crm.getDealsByIds;
   const page=await f.service.calendar('2026-11-25',null,context);
-  assert.equal(page.partial,true);assert.equal(page.bookings[0].dealId,'101');assert.equal(page.bookings[0].comment,'Актуальный комментарий');assert.ok(page.warning);
-  f.crm.getDeal=async()=>{throw new AppError(403,'ACCESS_DENIED','Нет доступа');};
+  assert.equal(page.bookings[0].dealId,'101');assert.equal(page.bookings[0].comment,'Актуальный комментарий');
+  denied=true;
   assert.deepEqual((await f.service.calendar('2026-11-25',null,context)).bookings,[]);assert.equal(f.writes.length,writes);
 });
 test('ошибка фильтра различает поиск и календарь и раскрывает только переданное имя поля',async()=>{
@@ -408,7 +479,7 @@ test('фильтры используют заданные ID воронок, к
   assert.equal(second.funnel,'42');assert.equal(second.funnelName,'Воронка №42');assert.equal(second.type,'company');
   assert.equal((await crm.searchDeals('Тест',context)).length,1);
   for(const deal of f.deals.values()) deal[f.dealKeys.date]='2026-11-25';
-  assert.equal((await crm.calendar('2026-11-25',null,context)).deals.length,1);
+  assert.equal((await crm.getDealsByIds(['101','102'],context)).deals.length,1);
   assert.ok(requests.filter(path=>path.startsWith('/deals?')).every(path=>!new URL(path,'https://test.invalid').searchParams.has('filter[categoryId]')));
   f.deals.get('101').categoryId=500;
   assert.equal((await crm.getDeal('101',context)).funnel,'500');

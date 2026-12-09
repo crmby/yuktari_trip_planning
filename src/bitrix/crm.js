@@ -2,9 +2,11 @@ import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { CONTACT_FIELDS, DEAL_FIELDS, PLANNING_FUNNEL_IDS, normalizeField } from './fields.js';
 import { AppError, requireId } from './errors.js';
+import { mapConcurrent } from './concurrency.js';
 
 const asArray = value => Array.isArray(value) ? value : [];
 const scalar = value => value === null || value === undefined || value === false ? '' : Array.isArray(value) ? value.length === 1 ? String(value[0]) : value.length ? value.join(', ') : '' : typeof value === 'object' ? '' : String(value);
+export const DEAL_PAGE_SIZE = 20;
 export function crmDate(value) {
   if (/^\d{4}-\d{2}-\d{2}$/.test(value || '')) return value;
   const date = new Date(value);
@@ -104,7 +106,7 @@ export function createCrm(call, { routeIblockId = '', referenceStore } = {}) {
       }
     }
   }
-  async function getRaw(id, context, meta, providedDeal, contactsCache) {
+  async function getRaw(id, context, meta, providedDeal, contactsCache, {includeProducts=true}={}) {
     const deal = providedDeal || (await api(`/deals/${requireId(id, 'сделки')}`, context)).data;
     const categoryId = String(deal.categoryId ?? 0);
     const funnel = meta.funnels.find(f => f.id === categoryId) || {id:categoryId,name:`Воронка №${categoryId}`};
@@ -114,7 +116,7 @@ export function createCrm(call, { routeIblockId = '', referenceStore } = {}) {
     const contactPath=`/contacts/${requireId(contactId,'контакта')}`;
     let contactRequest=contactsCache?.get(contactPath);
     if(!contactRequest){contactRequest=api(contactPath,context);contactsCache?.set(contactPath,contactRequest);}
-    const [contact, products] = await Promise.all([contactRequest, getProducts(id,context)]);
+    const [contact, products] = await Promise.all([contactRequest, includeProducts?getProducts(id,context):Promise.resolve({data:[]})]);
     return { deal, contact: contact.data, products: asArray(products.data), productsUnavailable:products.unavailable===true,productsErrorCode:products.errorCode || '', funnel };
   }
   function normalize(raw, meta, context) {
@@ -136,7 +138,7 @@ export function createCrm(call, { routeIblockId = '', referenceStore } = {}) {
       completion: scalar(deal.stageSemanticId) === 'S' ? 'Выполнен' : 'В работе',
     };
   }
-  async function getDeal(id, context) { const meta = await metadata(context); return normalize(await getRaw(id, context, meta), meta, context); }
+  async function getDeal(id, context, options) { const meta = await metadata(context); return normalize(await getRaw(id, context, meta,undefined,undefined,options), meta, context); }
   async function searchDeals(query, context) {
     const q=String(query || '').trim().slice(0,120),result=[];let after='';
     for(let page=0;page<100;page++) {
@@ -158,31 +160,34 @@ export function createCrm(call, { routeIblockId = '', referenceStore } = {}) {
     throw new AppError(422,'SEARCH_TOO_WIDE','Слишком много совпадений. Уточните название сделки.');
   }
 
-  async function calendar(date, cursor, context) {
-    const meta = await metadata(context); const result = [];
-    let next = null;
-    const after = cursor?.split(':')[1] || '';
-    const key = meta.deal.date.key, dateTime = meta.deal.date.type === 'datetime';
-    const query = new URLSearchParams({ limit: '20', 'order[id]': 'asc', select:['id','title','categoryId','contactId','companyId','currency','stageSemanticId',...Object.values(meta.deal).map(f=>f.key)].join(','), withTotal:'false' });
-    const filter={categoryId:{$in:PLANNING_FUNNEL_IDS.map(Number)}};
-    filter[key]=dateTime ? {$gte:`${date}T00:00:00+03:00`,$lte:`${date}T23:59:59+03:00`} : date;
-    if(after)filter.id={$gt:Number(requireId(after))};
-    query.set('filter',JSON.stringify(filter));
-    const page = await api('/deals?' + query, context,{operationLabel:'calendar'});
-    if (page.meta?.pageErrorSample || page.meta?.warnings?.some(w => /TRUNCATED|PARTIAL/.test(w.code))) throw new AppError(502, 'CALENDAR_PARTIAL', 'Битрикс24 вернул неполную страницу выездов. Повторите загрузку.');
-    const contactsCache=new Map();let unavailable=0;
-    for (let offset = 0; offset < asArray(page.data).length; offset += 4) {
-      const rows=await Promise.all(page.data.slice(offset,offset+4).map(async deal=>{
-        try{return normalize(await getRaw(deal.id,context,meta,Object.hasOwn(deal,meta.deal.date.key)?deal:undefined,contactsCache),meta,context);}
-        catch(error){if([403,404,409].includes(error.status)){unavailable++;return null;}throw error;}
-      }));result.push(...rows.filter(Boolean));
+  async function getDealsByIds(values, context) {
+    const ids = [...new Set(values.map(id => requireId(id, 'сделки')))];
+    if (!ids.length) return { deals: [], unavailable: 0, routes: [] };
+    if (ids.length > DEAL_PAGE_SIZE) throw new AppError(400, 'TOO_MANY_DEALS', 'За один запрос доступны 20 выездов.');
+    const meta = await metadata(context), contactsCache = new Map();
+    const query = new URLSearchParams({
+      filter: JSON.stringify({ id: { $in: ids.map(Number) }, categoryId: { $in: PLANNING_FUNNEL_IDS.map(Number) } }),
+      limit: String(DEAL_PAGE_SIZE), 'order[id]': 'asc', withTotal: 'false',
+      select: ['id', 'title', 'categoryId', 'contactId', 'companyId', 'currency', 'stageSemanticId', ...Object.values(meta.deal).map(field => field.key)].join(','),
+    });
+    let rows;
+    try{
+      const page=await api('/deals?'+query,context,{operationLabel:'calendar'});
+      if(page.meta?.hasMore || page.meta?.pageErrorSample || page.meta?.warnings?.some(w=>/TRUNCATED|PARTIAL/.test(w.code)))throw new AppError(502,'CALENDAR_PARTIAL','Битрикс24 вернул неполную страницу выездов. Повторите загрузку.');
+      rows=asArray(page.data).filter(deal=>ids.includes(String(deal.id)) && PLANNING_FUNNEL_IDS.includes(String(deal.categoryId ?? 0)));
+    }catch(error){
+      if(error.code!=='UNKNOWN_FILTER_FIELD')throw error;
+      // Some portals reject list filters: still recheck access by exact IDs.
+      rows=ids.map(id=>({id}));
     }
-    if (page.meta?.hasMore) {
-      const last = scalar(page.meta.nextAfterId || page.data.at(-1)?.id);
-      if (!last || last === after) throw new AppError(502, 'CALENDAR_CURSOR_FAILED', 'Ошибка продолжения списка сделок.');
-      next = `0:${last}`;
-    }
-    return { deals: result, next, unavailable };
+    const loaded = await mapConcurrent(rows, 4, async row => {
+      try{
+        const raw=await getRaw(row.id,context,meta,Object.hasOwn(row,meta.deal.date.key)?row:undefined,contactsCache);
+        return PLANNING_FUNNEL_IDS.includes(raw.funnel.id)?normalize(raw,meta,context):null;
+      }catch(error){if([403,404,409].includes(error.status))return null;throw error;}
+    });
+    const deals = loaded.filter(Boolean);
+    return { deals, unavailable: ids.length - deals.length, routes: meta.routes };
   }
   async function employeeDirectory(context,{refresh=false}={}) { return cached(context,'employees',refresh,async()=>{
     const people=[];
@@ -221,5 +226,5 @@ export function createCrm(call, { routeIblockId = '', referenceStore } = {}) {
     if (Object.keys(fields.contact).length) await api(`/contacts/${requireId(contactId)}`, context, { method: 'PATCH', body: fields.contact });
     if (Object.keys(fields.deal).length) await api(`/deals/${requireId(id)}`, context, { method: 'PATCH', body: fields.deal });
   }
-  return { metadata, getDeal, getRaw, normalize, searchDeals, calendar, employees, employeeDirectory, writeFields, write, api };
+  return { metadata, getDeal, getRaw, normalize, searchDeals, getDealsByIds, employees, employeeDirectory, writeFields, write, api };
 }

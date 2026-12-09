@@ -136,7 +136,7 @@ function bookingRow(b, index) {
     <td><span class="cell-title">${escape(deal.client)}</span>${escape(b.city || deal.city)}<span class="cell-detail">${escape(routeLabel(b.route))}</span>${live ? `<a class="text-link cell-detail" href="${escape(deal.url)}" target="_blank" rel="noopener noreferrer">Сделка №${escape(deal.id)}</a>` : `<button class="text-link cell-detail" type="button" data-edit="${escape(b.id)}">Демо-сделка №${escape(deal.id)}</button>`}<span class="cell-detail">${escape(funnelLabel(deal))}</span></td>
     <td>${escape(b.address || 'Адрес не указан')}${b.apartment ? `<span class="cell-detail">Кв. / офис ${escape(b.apartment)}</span>` : ''}</td><td>${escape(deal.phone || '—')}</td>
     <td>${productsNotice(deal)}${deal.products.map(p => `<div class="cell-product">${escape(p.name)}<span class="cell-detail">${escape(p.quantity ?? 1)} × ${money(p.price, p.currency)}</span></div>`).join('')}<span class="cell-detail">Работа: ${b.duration} мин.</span></td>
-    <td>${b.source==='crm'?'<span class="tag">Из CRM · по дате обслуживания</span>':''}<span class="cell-window">${b.windowStart && b.windowEnd?escape(b.windowStart)+'–'+escape(b.windowEnd):'Окно приезда не указано'}</span><div class="cell-comment">${escape(b.comment || 'Без дополнительных пожеланий')}</div>${Number.isFinite(minutes(b.actualStart))?`<span class="cell-detail">${assignmentStatus(b)==='assigned'?'Резерв мастера':'Время выезда'}: ${escape(b.actualStart)}–${time(minutes(b.actualStart) + b.duration)}</span>`:''}</td>
+    <td><span class="cell-window">${b.windowStart && b.windowEnd?escape(b.windowStart)+'–'+escape(b.windowEnd):'Окно приезда не указано'}</span><div class="cell-comment">${escape(b.comment || 'Без дополнительных пожеланий')}</div>${Number.isFinite(minutes(b.actualStart))?`<span class="cell-detail">${assignmentStatus(b)==='assigned'?'Резерв мастера':'Время выезда'}: ${escape(b.actualStart)}–${time(minutes(b.actualStart) + b.duration)}</span>`:''}</td>
     <td><span class="cell-title">${escape(master?.name || 'Не назначен')}</span><span class="assignment-status ${assignmentStatus(b)}"><span class="status-dot" aria-hidden="true"></span>${assignmentStatus(b)==='assigned'?'Мастер назначен':'Ожидает назначения'}</span>${candidateSummary(b)}${errors.map(error => `<span class="conflict-text">${escape(error)}</span>`).join('')}</td>
     <td><div class="row-actions">${b.status!=='cancelled'?`<button class="button small" type="button" data-assign="${escape(b.id)}">${masterIds(b).length?'Переназначить мастера':'Назначить мастера'}</button><button class="button small danger" type="button" data-cancel="${escape(b.id)}">Отменить выезд</button>`:'Отменён'}</div></td></tr>`;
 }
@@ -454,6 +454,11 @@ function mergeDeal(result) {
   if (result.booking) state.bookings.push(result.booking);
   if (result.revision !== undefined) state.revision = result.revision;
 }
+function mergeRows(current,incoming,key){
+  const rows=new Map(current.map(row=>[row[key],row]));
+  for(const row of incoming){rows.delete(row[key]);rows.set(row[key],row);}
+  return [...rows.values()];
+}
 async function loadLiveDeal(id) {
   if (!id) return;
   try {
@@ -463,7 +468,7 @@ async function loadLiveDeal(id) {
     mergeDeal(result); renderSelectors(id);
     const deal = result.deal, booking = result.booking;
     editingBooking = booking?.status !== 'cancelled' ? booking?.id || null : null;
-    fillBooking({ ...deal, dealId: deal.id, date: deal.date || $('#sheet-date').value,
+    fillBooking({ ...deal, dealId: deal.id, date: booking?.date || deal.date || $('#sheet-date').value,
       windowStart: deal.windowStart || '09:00', windowEnd: deal.windowEnd || '12:00',
       position: booking?.position || '09:00', duration: deal.duration || '',assignedMasterId:masterIds(booking || {})[0] || '' });
     $('#booking-title').textContent = `Выезд по сделке №${deal.id}`;
@@ -485,10 +490,10 @@ async function loadLiveCalendar(more = false) {
       if (generation !== calendarGeneration) return;
       if (first && !more) state.bookings = state.bookings.filter(b => b.date !== date);
       first = false;
-      for (const deal of result.deals) state.deals = state.deals.filter(d => d.id !== deal.id).concat(deal);
-      for (const booking of result.bookings) state.bookings = state.bookings.filter(b => b.dealId !== booking.dealId).concat(booking);
+      state.deals=mergeRows(state.deals,result.deals,'id');
+      state.bookings=mergeRows(state.bookings,result.bookings,'dealId');
       state.revision = result.revision;
-      if(result.warning)notify('Показаны сохранённые выезды приложения. Дополнительный список CRM не загружен. '+result.warning,true);
+      if(result.warning)notify(result.warning,true);
       cursor = result.next; calendarCursor = cursor;
       renderSheet();
       if (!cursor) break;

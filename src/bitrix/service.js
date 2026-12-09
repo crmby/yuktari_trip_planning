@@ -129,6 +129,8 @@ export function createPlanningService({ crm, store, managerIds = [], appUrl, wia
       requireSection(accessFor(context,state),input.cancel?'sheet':'booking');
       const previous = state.operations.find(op => op.id === operationId && op.userId === context.id);
       if (previous) {
+        const active=state.bookings.find(b=>b.dealId===previous.dealId);
+        if(previous.bookingId && active?.id!==previous.bookingId || !previous.bookingId && state.retiredBookings?.some(b=>b.dealId===previous.dealId))throw new AppError(409,'OPERATION_SUPERSEDED','Операция относится к предыдущему выезду. Откройте актуальную запись.');
         const current = await crm.getDeal(previous.dealId, context);
         if (current.contactId === previous.contactId && matches(current, previous.draft)) {
           const booking = state.bookings.find(b => b.dealId === previous.dealId);
@@ -147,17 +149,22 @@ export function createPlanningService({ crm, store, managerIds = [], appUrl, wia
       // Recheck after slow CRM reads, immediately before admitting a reservation.
       draft.funnel=String(current.funnel);
       if(!cancelling)await wialon?.refreshState(state,persist);
+      const newLifecycle=!cancelling && (old?.status==='cancelled' || old?.wialon?.code==='WIALON_ORDER_MISSING');
       const planning = { ...planningState(state), mode: 'bitrix', deals: [current], routeOptions: meta.routes };
       const error = validateDraft(draft, planning); if (!cancelling && error) throw new AppError(400, 'INVALID_BOOKING', error);
-      const selected=input.assignedMasterId===undefined ? masterIds(old || {}) : input.assignedMasterId ? [String(input.assignedMasterId)] : [];
+      const selected=input.assignedMasterId===undefined ? masterIds(old?.status==='cancelled'?{}:old || {}) : input.assignedMasterId ? [String(input.assignedMasterId)] : [];
       const slot = cancelling ? { masterId: old?.masterId || '',masterIds:old ? masterIds(old):[], actualStart: old?.actualStart || current.windowStart || '09:00' } : findSlot(draft, planning, old?.id,selected);
       if (slot.error) throw new AppError(409, 'NO_CAPACITY', slot.error);
       const assigned=cancelling?masterIds(old || {}):selected;
       if(!cancelling)for(const id of assigned){const issue=assignmentError(id,{...draft,actualStart:slot.actualStart},planning,old?.id);if(issue)throw new AppError(409,'MASTER_UNAVAILABLE',issue);}
-      const booking = { ...draft, ...slot,manualAssignment:!cancelling && (input.assignedMasterId!==undefined ? Boolean(input.assignedMasterId) : old?.manualAssignment===true),candidateIds:cancelling?old?.candidateIds || []:slot.masterIds,masterIds:assigned,masterId:assigned[0] || '', id: old?.id || randomUUID(), syncState: 'pending', updatedBy: context.id };
+      const booking = { ...draft, ...slot,manualAssignment:!cancelling && (input.assignedMasterId!==undefined ? Boolean(input.assignedMasterId) : old?.manualAssignment===true && old?.status!=='cancelled'),candidateIds:cancelling?old?.candidateIds || []:slot.masterIds,masterIds:assigned,masterId:assigned[0] || '', id: newLifecycle?randomUUID():old?.id || randomUUID(), syncState: 'pending', updatedBy: context.id };
+      if(newLifecycle){
+        state.retiredBookings ||= [];state.retiredBookings.push({...old,status:'cancelled',retiredAt:new Date().toISOString(),replacedBy:booking.id});
+        wialon?.retire(state,old);
+      }
       state.bookings = state.bookings.filter(b => b.dealId !== draft.dealId); state.bookings.push(booking);
       const writeDraft = cancelling ? { ...draft, date: '', windowStart: '', windowEnd: '' } : draft;
-      const operation = { id: operationId, userId: context.id, dealId: draft.dealId, contactId: current.contactId, draft: writeDraft, cancel: cancelling, status: 'pending', at: new Date().toISOString() };
+      const operation = { id: operationId,bookingId:booking.id, userId: context.id, dealId: draft.dealId, contactId: current.contactId, draft: writeDraft, cancel: cancelling, status: 'pending', at: new Date().toISOString() };
       state.operations.push(operation); state.operations = state.operations.filter(op => op.status !== 'done').concat(state.operations.filter(op => op.status === 'done').slice(-100));
       await persist(state); // Reserve durably before any CRM write; unresolved writes keep the reservation.
       try {
@@ -351,6 +358,8 @@ export function createPlanningService({ crm, store, managerIds = [], appUrl, wia
     const result=await store.transaction(async (state, persist) => {
       const operation = state.operations.find(op => op.id === input.operationId && op.userId === context.id);
       if (!operation) throw new AppError(404, 'OPERATION_NOT_FOUND', 'Операция сохранения не найдена.');
+      const active=state.bookings.find(b=>b.dealId===operation.dealId);
+      if(operation.bookingId && active?.id!==operation.bookingId || !operation.bookingId && state.retiredBookings?.some(b=>b.dealId===operation.dealId))throw new AppError(409,'OPERATION_SUPERSEDED','Операция относится к предыдущему выезду. Откройте актуальную запись.');
       const current = await crm.getDeal(operation.dealId, context);
       if (current.contactId !== operation.contactId || !matches(current, operation.draft)) throw new AppError(409, 'CRM_RECONCILIATION_REQUIRED', 'CRM пока не подтверждает все значения. Проверьте контакт и сделку; резерв сохранён.');
       const booking = state.bookings.find(b => b.dealId === operation.dealId);

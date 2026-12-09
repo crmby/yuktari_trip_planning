@@ -7,7 +7,12 @@ export function createWialonIntegration({config={},store,portal,client=createWia
   const enabled=config.enabled===true;
   let pulling, exporting, timer, stopped=false, lastRead=0, health={ok:!enabled,message:enabled?'Подключение Wialon ещё не проверено.':'Wialon отключён.'};
   function configured(){if(!config.token || !config.resourceId)throw new WialonError('WIALON_CONFIG_REQUIRED','Заполните WIALON_TOKEN и WIALON_RESOURCE_ID на сервере.');}
-  function show(booking,job){booking.wialon={status:job.status,orderId:job.orderId || '',message:job.message || ''};}
+  const savedBooking=(state,id)=>state.bookings.find(b=>b.id===id) || state.retiredBookings?.find(b=>b.id===id);
+  function show(booking,job){booking.wialon={status:job.status,code:job.code || '',orderId:job.orderId || '',message:job.message || ''};}
+  function retire(state,booking){
+    const job=state.wialonJobs?.find(job=>job.id===booking.id);
+    if(job && job.status!=='cancelled')Object.assign(job,{version:job.version+1,cancel:true,payload:null,status:'queued',code:'',message:'Проверяем отмену предыдущего выезда в Wialon.'});
+  }
   function capture(state,booking,deal){
     if(!enabled)return;
     booking.funnel=String(deal.funnel ?? booking.funnel ?? '');
@@ -26,7 +31,7 @@ export function createWialonIntegration({config={},store,portal,client=createWia
   }
   async function change(id,version,changeJob){
     return store.transaction(async(state,persist)=>{
-      const job=state.wialonJobs?.find(j=>j.id===id),booking=state.bookings.find(b=>b.id===id);
+      const job=state.wialonJobs?.find(j=>j.id===id),booking=savedBooking(state,id);
       if(!job || job.version!==version || !booking || booking.syncState!=='synced')return false;
       if(await changeJob(job,booking,state)===false)return false;
       show(booking,job);await persist(state);return true;
@@ -47,15 +52,25 @@ export function createWialonIntegration({config={},store,portal,client=createWia
     let changed=reservationsChanged;
     state.reservations=reservations;
     for(const job of jobs){
-      const booking=state.bookings.find(b=>b.id===job.id);
+      const booking=savedBooking(state,job.id);
       if(!booking || booking.syncState!=='synced' || job.resourceId!==config.resourceId)continue;
       const matches=orders.filter(order=>order.p?.cid===job.label);
       if(matches.length>1){
         if(job.code!=='WIALON_DUPLICATE'){job.status='conflict';job.code='WIALON_DUPLICATE';job.message='В Wialon несколько заявок с одним ID приложения. Назначение остановлено.';show(booking,job);changed=true;}
         continue;
       }
-      const order=matches[0];if(!order)continue;
-      if(job.orderId && (String(order.id)!==job.orderId || job.orderUid && String(order.uid)!==job.orderUid))continue;
+      const order=matches[0];
+      if(!order){
+        if(job.orderId && !job.cancel && booking.status!=='cancelled'){
+          const identityChanged=orders.some(o=>String(o.id)===job.orderId),code=identityChanged?'WIALON_IDENTITY_CHANGED':'WIALON_ORDER_MISSING';
+          if(job.code!==code){job.code=code;job.status='blocked';job.message=identityChanged?'Идентификаторы заявки Wialon изменились. Проверьте связь вручную.':'Связанная заявка отсутствует в Wialon. Сохраните выезд повторно для отправки новой заявки.';show(booking,job);changed=true;}
+        }
+        continue;
+      }
+      if(job.orderId && (String(order.id)!==job.orderId || job.orderUid && String(order.uid)!==job.orderUid)){
+        if(job.code!=='WIALON_IDENTITY_CHANGED'){job.code='WIALON_IDENTITY_CHANGED';job.status='conflict';job.message='Идентификаторы заявки Wialon изменились. Проверьте связь вручную.';show(booking,job);changed=true;}
+        continue;
+      }
       if(!job.orderId){job.orderId=String(order.id);job.orderUid=String(order.uid);changed=true;}
       if(booking.status==='cancelled')continue;
       const differences=orderDifferences(order,job.payload);
@@ -65,7 +80,7 @@ export function createWialonIntegration({config={},store,portal,client=createWia
         if(job.code!=='WIALON_ORDER_CHANGED' || job.message!==message){job.status='conflict';job.code='WIALON_ORDER_CHANGED';job.message=message;show(booking,job);changed=true;}
         continue;
       }
-      if(['sending','uncertain'].includes(job.status)){
+      if(['sending','uncertain'].includes(job.status) || job.code==='WIALON_ORDER_MISSING'){
         job.exportedSignature=job.signature;job.createUncertain=false;job.status='sent';job.code='';job.message='Сохранение Wialon подтверждено чтением.';show(booking,job);changed=true;
       }
       if(Number(order.s)>1)continue; // Completion/cancellation is not an implicit app action.
@@ -118,21 +133,22 @@ export function createWialonIntegration({config={},store,portal,client=createWia
       if(value===raw || !raw && !unitIds.includes(unitId))continue;
       await client.call('item/update_profile_field',{itemId:Number(unitId),n:COMPATIBILITY_FIELD,v:value});
       // Subsequent jobs in this batch must merge the newly written value.
-      unit.pflds ||= {};unit.pflds[COMPATIBILITY_FIELD]={n:COMPATIBILITY_FIELD,v:value};
       if(field)field.v=value;
+      else unit.pflds[COMPATIBILITY_FIELD]={n:COMPATIBILITY_FIELD,v:value};
     }
   }
   async function exportOne(snapshot,units){
     const {id,version}=snapshot;
     try {
       if(snapshot.resourceId!==config.resourceId)throw new WialonError('WIALON_RESOURCE_CHANGED','Ресурс изменён. Существующая связь Wialon требует ручной проверки.');
-      let state=await store.read(),booking=state.bookings.find(b=>b.id===id);
+      let state=await store.read(),booking=savedBooking(state,id);
       if(!booking || booking.syncState!=='synced')return;
       const orders=await client.orders(config.resourceId),matches=orders.filter(o=>o.p?.cid===snapshot.label);
       if(matches.length>1)throw new WialonError('WIALON_DUPLICATE','Несколько заявок Wialon с одним ID. Проверьте их вручную.');
       const existing=matches[0];
-      if(snapshot.createUncertain && !existing){await change(id,version,job=>{job.status='uncertain';job.message='Результат предыдущего импорта неизвестен. Автоматический повтор остановлен; проверьте Logistics.';});return;}
-      if(snapshot.orderId && (!existing || String(existing.id)!==snapshot.orderId || snapshot.orderUid && String(existing.uid)!==snapshot.orderUid))throw new WialonError('WIALON_ORDER_MISSING','Связанная заявка Wialon удалена или заменена. Автоматическое создание остановлено.');
+      if(snapshot.orderId && (existing && (String(existing.id)!==snapshot.orderId || snapshot.orderUid && String(existing.uid)!==snapshot.orderUid) || !existing && orders.some(o=>String(o.id)===snapshot.orderId)))throw new WialonError('WIALON_IDENTITY_CHANGED','Идентификаторы заявки Wialon изменились. Автоматическое создание остановлено.');
+      if(!snapshot.cancel && snapshot.orderId && !existing)throw new WialonError('WIALON_ORDER_MISSING','Связанная заявка отсутствует в Wialon. Сохраните выезд повторно для отправки новой заявки.');
+      if(snapshot.createUncertain && !existing && !snapshot.orderId){await change(id,version,job=>{job.status='uncertain';job.message='Результат предыдущего импорта неизвестен. Автоматический повтор остановлен; проверьте Logistics.';});return;}
       if(snapshot.cancel){
         if(existing?.p?.r?.id)throw new WialonError('WIALON_ORDER_IN_ROUTE','Выезд отменён в приложении. Удалите его из построенного маршрута Logistics вручную.');
         if(existing)await client.call('order/update',{itemId:Number(config.resourceId),id:Number(existing.id),callMode:'delete'});
@@ -212,5 +228,5 @@ export function createWialonIntegration({config={},store,portal,client=createWia
     });kick();return {queued:true};
   }
   if(enabled && autoStart){timer=setTimeout(tick,0);timer.unref?.();}
-  return {enabled,capture,invalidate,kick,pull,refreshState,flush,availability,listUnits,retry,status:()=>({enabled,...health,logisticsUrl:config.importUrl?new URL(config.importUrl).origin:''}),stop(){stopped=true;clearTimeout(timer);}};
+  return {enabled,capture,retire,invalidate,kick,pull,refreshState,flush,availability,listUnits,retry,status:()=>({enabled,...health,logisticsUrl:config.importUrl?new URL(config.importUrl).origin:''}),stop(){stopped=true;clearTimeout(timer);}};
 }

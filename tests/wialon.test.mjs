@@ -22,9 +22,10 @@ const deal={id:'101',funnel:'0',client:'Тестовый клиент',phone:'Т
 async function setup(t){
   const dir=await mkdtemp(join(tmpdir(),'yuktari-wialon-'));t.after(()=>rm(dir,{recursive:true,force:true}));
   const store=createStore(dir),remote=[],units=[{id:101,nm:'Объект А',pflds:{}},{id:102,nm:'Объект Б',pflds:{7:{n:COMPATIBILITY_FIELD,v:JSON.stringify({other:'keep',unitRequirements:{values:['existing']}})}}}],calls=[];
+  let nextOrderId=1;
   const client={
     async orders(){calls.push('orders');return structuredClone(remote);},async units(){return structuredClone(units);},async events(){return true;},
-    async importOrder(resourceId,payload){calls.push('import');remote.push({...structuredClone(payload),id:remote.length+1,uid:1000+remote.length,s:0});},
+    async importOrder(resourceId,payload){calls.push('import');const id=nextOrderId++;remote.push({...structuredClone(payload),id,uid:1000+id,s:0});},
     async call(method,input){calls.push(method);
       if(method==='item/update_profile_field')units.find(u=>u.id===input.itemId).pflds={1:{n:input.n,v:input.v}};
       else if(method==='order/update'){
@@ -195,6 +196,49 @@ test('Wialon: отменённая заявка не воскресает; по�
 test('Wialon: удалённая удалённо заявка не создаётся автоматически повторно',async t=>{
   const f=await setup(t);await f.integration.flush();f.remote.length=0;
   await f.store.transaction(async(s,p)=>{f.integration.invalidate(s);await p(s);});await f.integration.flush();assert.equal(f.calls.filter(v=>v==='import').length,1);assert.equal((await f.store.read()).wialonJobs[0].code,'WIALON_ORDER_MISSING');
+});
+async function lifecycle(t){
+  const f=await setup(t),crm=fixture();
+  await f.store.transaction(async(s,p)=>{s.bookings=[];s.wialonJobs=[];await p(s);});
+  crm.contacts.get('201')[crm.contactKeys.address]='Тестовый адрес|53.9;27.5';
+  const service=createPlanningService({crm:crm.crm,store:f.store,wialon:{...f.integration,kick(){}}});
+  const request=async()=>{const d=await crm.crm.getDeal('101',context);return {operationId:randomUUID(),expectedRevision:d.revision,draft:{...d,dealId:d.id,date:'2026-11-25',windowStart:'09:00',windowEnd:'11:00',duration:30,route:'81',address:d.address,years:'12',comment:'Новая заявка'}};};
+  return {...f,crm,service,request};
+}
+test('Wialon: удаление заявки и отмена выезда, затем новая запись создают новую связь без старого неопределённого импорта',async t=>{
+  const f=await lifecycle(t),firstRequest=await f.request();
+  const first=await f.service.save({...firstRequest,assignedMasterId:'m1'},context);await f.integration.flush();
+  const oldOrder=structuredClone(f.remote[0]);f.remote.length=0;
+  await f.store.transaction(async(s,p)=>{s.wialonJobs[0].createUncertain=true;await p(s);});
+  const cancelRequest={operationId:randomUUID()};await f.service.cancelBooking(first.booking.id,cancelRequest,context);
+  const secondRequest=await f.request(),second=await f.service.save(secondRequest,context);
+  assert.notEqual(first.booking.id,second.booking.id);assert.deepEqual(second.booking.masterIds,[]);await f.integration.flush();
+  assert.equal(f.remote.length,1);assert.notEqual(f.remote[0].p.cid,oldOrder.p.cid);assert.notEqual(f.remote[0].id,oldOrder.id);assert.match(f.remote[0].p.d,/Сколько лет системе: 12/);
+  const state=await f.store.read();assert.equal(state.bookings.length,1);assert.equal(state.retiredBookings[0].id,first.booking.id);assert.equal(state.retiredBookings[0].status,'cancelled');
+  assert.equal(state.wialonJobs.find(j=>j.id===first.booking.id).status,'cancelled');assert.equal(state.wialonJobs.find(j=>j.id===second.booking.id).status,'sent');
+  await assert.rejects(f.service.cancelBooking(second.booking.id,cancelRequest,context),{code:'OPERATION_SUPERSEDED'});
+  await assert.rejects(f.service.save(firstRequest,context),{code:'OPERATION_SUPERSEDED'});
+  await assert.rejects(f.service.reconcile({operationId:firstRequest.operationId},context),{code:'OPERATION_SUPERSEDED'});
+  const replay=await f.service.save(secondRequest,context);assert.equal(replay.booking.id,second.booking.id);await f.integration.flush();assert.equal(f.remote.length,1);
+});
+test('Wialon: повторное сохранение проблемной записи восстанавливает отправку только после подтверждённого отсутствия старой заявки',async t=>{
+  const f=await lifecycle(t),first=await f.service.save(await f.request(),context);await f.integration.flush();const oldCid=f.remote[0].p.cid;
+  f.remote.length=0;await f.store.transaction(async(s,p)=>{s.wialonJobs[0].createUncertain=true;await p(s);});
+  await f.integration.pull();assert.equal((await f.store.read()).bookings[0].wialon.code,'WIALON_ORDER_MISSING');
+  assert.equal(f.calls.filter(c=>c==='import').length,1); // No automatic recreation from a read.
+  const second=await f.service.save(await f.request(),context);assert.notEqual(second.booking.id,first.booking.id);await f.integration.flush();
+  assert.equal(f.remote.length,1);assert.notEqual(f.remote[0].p.cid,oldCid);assert.equal((await f.store.read()).bookings[0].wialon.status,'sent');
+});
+test('Wialon: переименование связи существующего ID не считается удалением и не допускает повторного создания',async t=>{
+  const f=await lifecycle(t),first=await f.service.save(await f.request(),context);await f.integration.flush();f.remote[0].p.cid='changed-externally';
+  await f.integration.pull();assert.equal((await f.store.read()).bookings[0].wialon.code,'WIALON_IDENTITY_CHANGED');
+  const second=await f.service.save(await f.request(),context);assert.equal(second.booking.id,first.booking.id);await f.integration.flush();assert.equal(f.remote.length,1);assert.equal(f.calls.filter(c=>c==='import').length,1);
+});
+test('Wialon: если отсутствовавшая заявка снова появилась, повторное сохранение обновляет её без новой связи',async t=>{
+  const f=await lifecycle(t),first=await f.service.save(await f.request(),context);await f.integration.flush();const original=f.remote.pop();
+  await f.integration.pull();assert.equal((await f.store.read()).bookings[0].wialon.code,'WIALON_ORDER_MISSING');
+  f.remote.push(original);const second=await f.service.save(await f.request(),context);assert.equal(second.booking.id,first.booking.id);await f.integration.flush();
+  assert.equal(f.remote.length,1);assert.equal(f.calls.filter(c=>c==='import').length,1);assert.equal((await f.store.read()).bookings[0].wialon.status,'sent');
 });
 test('Wialon: сохранение CRM запускает очередь после подтверждения, изменение даты CRM не отправляет новую заявку',async t=>{
   const f=await setup(t),crm=fixture();f.integration.stop();

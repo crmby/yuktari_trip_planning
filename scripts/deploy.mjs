@@ -93,7 +93,7 @@ try {
       runtime: 'node20', install: 'cd /opt/app && npm ci --omit=dev',
       start: 'cd /opt/app && node src/server.js', port: '3000', cleanDeploy: 'true',
       displayName: 'Планирование выездов', description: 'Планирование выездов сотрудников Юктари',
-      changelog: process.env.DEPLOY_CHANGELOG || 'В комментарий заявки Wialon добавлен возраст системы. Комментарий клиента и услуги сохраняются; отдельное поле Logistics не требуется.',
+      changelog: process.env.DEPLOY_CHANGELOG || 'Исправлено создание выезда после отмены: новая связь Wialon вместо старой. Повторное сохранение восстанавливает отправку при подтверждённом отсутствии прежней заявки.',
       env: JSON.stringify(runtimeEnv), dataDirs: JSON.stringify([dataDir]),
     })) form.set(name, value);
     if (catalogChoice !== undefined) form.set('showInBitrix24',String(catalogChoice));

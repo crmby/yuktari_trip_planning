@@ -1,5 +1,5 @@
 import { createWialonClient, WialonError } from './client.js';
-import { bookingLabel, digest, orderPayload, orderMatches, candidates, mappedUnits, mergeCompatibility, COMPATIBILITY_FIELD, remoteAssignment, remoteReservations, candidateFields } from './model.js';
+import { bookingLabel, digest, orderPayload, orderMatches, orderDifferences, differenceLabels, candidates, mappedUnits, mergeCompatibility, COMPATIBILITY_FIELD, remoteAssignment, remoteReservations, candidateFields } from './model.js';
 
 const now=()=>new Date().toISOString();
 const safeError=error=>error instanceof WialonError ? {code:error.code,message:error.message} : {code:'WIALON_UNAVAILABLE',message:'Не удалось проверить Wialon. Подбор остановлен до восстановления соединения.'};
@@ -58,9 +58,11 @@ export function createWialonIntegration({config={},store,portal,client=createWia
       if(job.orderId && (String(order.id)!==job.orderId || job.orderUid && String(order.uid)!==job.orderUid))continue;
       if(!job.orderId){job.orderId=String(order.id);job.orderUid=String(order.uid);changed=true;}
       if(booking.status==='cancelled')continue;
-      if(!orderMatches(order,job.payload)){
+      const differences=orderDifferences(order,job.payload);
+      if(differences.length){
         if(['queued','sending'].includes(job.status))continue; // An explicit edit is waiting to be exported.
-        if(job.code!=='WIALON_ORDER_CHANGED'){job.status='conflict';job.code='WIALON_ORDER_CHANGED';job.message='Данные или требования заявки Wialon отличаются от сохранённого выезда. Проверьте маршрут.';show(booking,job);changed=true;}
+        const message='В Wialon отличаются поля: '+differenceLabels(differences)+'. Проверьте заявку в Logistics.';
+        if(job.code!=='WIALON_ORDER_CHANGED' || job.message!==message){job.status='conflict';job.code='WIALON_ORDER_CHANGED';job.message=message;show(booking,job);changed=true;}
         continue;
       }
       if(['sending','uncertain'].includes(job.status)){

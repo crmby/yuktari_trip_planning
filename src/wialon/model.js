@@ -43,9 +43,27 @@ export function orderPayload(booking,deal,label,resourceId) {
     tf:unixTime(booking.date,booking.windowStart),tt:unixTime(booking.date,booking.windowEnd),...point,r:100,u:0,f:0,trt:0,tz:10800,
     cmp:{unitRequirements:{values:[label]}},callMode:'create'};
 }
-export function orderMatches(order,payload){
-  return payload && ['tf','tt','x','y'].every(key=>Number(order[key])===Number(payload[key])) && Number(order.p?.ut)===payload.p.ut && ['a','cid','n','p','d'].every(key=>String(order.p?.[key] || '')===String(payload.p[key] || '')) && order.cmp?.unitRequirements?.values?.includes(payload.p.cid);
+const FIELD_LABELS={payload:'данные приложения',tf:'начало окна',tt:'конец окна',x:'долгота',y:'широта','p.ut':'длительность','p.a':'адрес','p.cid':'связь с приложением','p.n':'имя клиента','p.p':'телефон','p.d':'комментарий и услуги',cmp:'требования мастеров'};
+function numericEqual(left,right,tolerance=0){
+  const valid=value=>(typeof value==='number' || typeof value==='string' && value.trim()!=='') && Number.isFinite(Number(value));
+  return valid(left) && valid(right) && Math.abs(Number(left)-Number(right))<=tolerance;
 }
+const normalizedText=value=>String(value ?? '').replace(/\r\n?/g,'\n').trim().normalize('NFC');
+export function orderDifferences(order,payload){
+  if(!payload)return ['payload'];
+  const differences=['tf','tt'].filter(key=>!numericEqual(order?.[key],payload[key]));
+  // Storage/JSON round trips may round coordinates. This is at most ~1 cm,
+  // far below the point radius; a real move still remains a conflict.
+  differences.push(...['x','y'].filter(key=>!numericEqual(order?.[key],payload[key],1e-7)));
+  if(!numericEqual(order?.p?.ut,payload.p.ut))differences.push('p.ut');
+  if(order?.p?.cid!==payload.p.cid)differences.push('p.cid');
+  differences.push(...['a','n','p','d'].filter(key=>normalizedText(order?.p?.[key])!==normalizedText(payload.p[key])).map(key=>'p.'+key));
+  const values=order?.cmp?.unitRequirements?.values;
+  if(!Array.isArray(values) || !values.includes(payload.p.cid))differences.push('cmp');
+  return differences;
+}
+export const differenceLabels=fields=>fields.map(field=>FIELD_LABELS[field] || 'неизвестное поле').join(', ');
+export const orderMatches=(order,payload)=>orderDifferences(order,payload).length===0;
 export function remoteAssignment(order,booking,state) {
   if (!Number(order.u)) return {masterId:'',actualStart:booking.actualStart};
   const masters=state.masters.filter(m=>!m.deletedAt && String(m.wialon)===String(order.u));

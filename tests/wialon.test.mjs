@@ -9,7 +9,7 @@ import { createApp } from '../src/app.js';
 import { createWialonClient, WialonError } from '../src/wialon/client.js';
 import { readWialonConfig } from '../src/wialon/config.js';
 import { createWialonIntegration } from '../src/wialon/integration.js';
-import { COMPATIBILITY_FIELD, mergeCompatibility, coordinates, unixTime, candidates, remoteAssignment, remoteReservations } from '../src/wialon/model.js';
+import { COMPATIBILITY_FIELD, mergeCompatibility, coordinates, unixTime, candidates, remoteAssignment, remoteReservations, orderPayload,orderMatches,orderDifferences } from '../src/wialon/model.js';
 import { createStore } from '../src/bitrix/store.js';
 import { createPlanningService } from '../src/bitrix/service.js';
 import { assignmentError, findSlot } from '../public/js/planner.js';
@@ -50,6 +50,29 @@ test('Wialon: требования дополняются без удалени�
   const next=JSON.parse(mergeCompatibility(raw,'new',true));assert.deepEqual(next,{other:{x:1},unitRequirements:{mode:'keep',values:['existing','ours','new']}});
   assert.deepEqual(JSON.parse(mergeCompatibility(JSON.stringify(next),'ours',false)).unitRequirements.values,['existing','new']);
   for(const value of ['not json','[]','{"unitRequirements":{"values":"x"}}','{"unitRequirements":[]}'])assert.throws(()=>mergeCompatibility(value,'ours',true),{code:'WIALON_PROFILE_INVALID'});
+});
+test('Wialon: сверка допускает округление координат и формат переноса строк, но сохраняет реальные конфликты',()=>{
+  const payload=orderPayload(booking(),deal,'yuktari_test','12345'),order=structuredClone(payload);
+  order.x+=3e-10;order.y-=4e-10;order.p.d=order.p.d.replaceAll('\n','\r\n')+'\r\n';order.tf=String(order.tf);order.p.ut=String(order.p.ut);
+  assert.equal(orderMatches(order,payload),true);
+  for(const [field,change] of [
+    ['x',o=>o.x+=0.0001],['y',o=>o.y=null],['tf',o=>o.tf=Number(o.tf)+60],['tt',o=>o.tt=Number(o.tt)+60],
+    ['p.ut',o=>o.p.ut=3600],['p.a',o=>o.p.a='Другой адрес'],['p.n',o=>o.p.n='Другой клиент'],['p.p',o=>o.p.p='Другой телефон'],['p.d',o=>o.p.d='Другие услуги'],
+    ['p.cid',o=>o.p.cid+=' '],['cmp',o=>o.cmp={}],['cmp',o=>o.cmp.unitRequirements.values={}],
+  ]){const changed=structuredClone(order);change(changed);assert.deepEqual(orderDifferences(changed,payload),[field],field);}
+  assert.deepEqual(orderDifferences(order,null),['payload']);
+});
+test('Wialon: ложный конфликт округления снимается чтением без изменения заявки и повторного импорта',async t=>{
+  const f=await setup(t);await f.integration.flush();
+  f.remote[0].x+=3e-10;f.remote[0].y-=4e-10;
+  await f.store.transaction(async(s,p)=>{Object.assign(s.wialonJobs[0],{status:'conflict',code:'WIALON_ORDER_CHANGED',message:'Старая ошибка'});await p(s);});
+  const writes=f.calls.filter(c=>c!=='orders').length;await f.integration.pull();
+  const state=await f.store.read();assert.equal(state.bookings[0].wialon.status,'sent');assert.equal(f.remote.length,1);assert.equal(f.calls.filter(c=>c!=='orders').length,writes);
+});
+test('Wialon: реальное расхождение называет только поля, без значений клиента',async t=>{
+  const f=await setup(t);await f.integration.flush();f.remote[0].p.a='PRIVATE_ADDRESS';f.remote[0].tt+=60;
+  await f.integration.pull();const state=await f.store.read();
+  assert.match(state.bookings[0].wialon.message,/конец окна, адрес/);assert.ok(!state.bookings[0].wialon.message.includes('PRIVATE_ADDRESS'));assert.equal(state.wialonJobs[0].status,'conflict');
 });
 test('Wialon: импорт передаёт поля, длительность в секундах и ограничения обоим объектам; повтор не создаёт дубликат',async t=>{
   const f=await setup(t);await f.integration.flush();

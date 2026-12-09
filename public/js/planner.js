@@ -49,7 +49,7 @@ export function eligible(master,draft,deal) {
   return master.active && !master.deletedAt && (!draft.route ? master.reserve===true : routesOnDate(master,draft.date).includes(draft.route));
 }
 function blocks(state, masterId, date, ignoreId) {
-  return state.bookings.filter(b => b.id !== ignoreId && masterIds(b).includes(masterId) && b.date === date && b.status !== 'cancelled');
+  return [...state.bookings,...(state.reservations || [])].filter(b => b.id !== ignoreId && b.bookingId !== ignoreId && masterIds(b).includes(masterId) && b.date === date && b.status !== 'cancelled');
 }
 function fits(start, duration, bookings) {
   return bookings.every(b => start >= minutes(b.actualStart) + b.duration + BUFFER || start + duration + BUFFER <= minutes(b.actualStart));
@@ -79,7 +79,7 @@ export function findSlot(draft, state, ignoreId = null, assignedIds = []) {
   if (error) return { error };
   const deal = state.deals.find(d => d.id === draft.dealId);
   const reservations=new Map(),byId=new Map(state.masters.map(m=>[m.id,m]));
-  for(const booking of state.bookings)if(booking.id!==ignoreId && booking.date===draft.date && booking.status!=='cancelled')for(const id of masterIds(booking)){if(!reservations.has(id))reservations.set(id,[]);reservations.get(id).push(booking);}
+  for(const booking of [...state.bookings,...(state.reservations || [])])if(booking.id!==ignoreId && booking.bookingId!==ignoreId && booking.date===draft.date && booking.status!=='cancelled')for(const id of masterIds(booking)){if(!reservations.has(id))reservations.set(id,[]);reservations.get(id).push(booking);}
   const candidates=state.masters.map(master=>({master,shift:shiftFor(master,draft.date),reserved:reservations.get(master.id) || []}))
     .filter(({master,shift})=>shift && (assignedIds.length ? assignedIds.includes(master.id) && (!draft.route || !master.routeOverrides?.[draft.date]?.length || master.routeOverrides[draft.date].includes(draft.route)) : eligible(master,draft,deal)));
   let best=null;

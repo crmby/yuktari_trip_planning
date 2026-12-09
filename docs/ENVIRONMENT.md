@@ -69,3 +69,18 @@ npm run deploy -- --key-source=app
 app:check по-прежнему использует имеющийся VIBE_API_KEY для чтения карточки OAuth-приложения, а для сервера — явно выбранный источник. Поэтому наличие доступа к обеим карточкам проверяется раздельно. При любом отказе проверки сервера доставка останавливается.
 
 Источник: [авторизация инфраструктурных операций](https://vibecode.bitrix24.tech/docs/infra), [управляющая привязка сервера](https://vibecode.bitrix24.tech/docs/infra/server-access-recovery).
+
+
+## Wialon Logistics (0.7.0)
+
+Полная инструкция — [WIALON.md](WIALON.md). Переменные передаются скриптом deploy в окружение приложения; в браузер токен не попадает.
+
+| Переменная | Где взять / значение |
+|---|---|
+| WIALON_ENABLED | true после настройки подключения и сопоставлений, иначе false (по умолчанию) |
+| WIALON_TOKEN | Имеющийся токен Wialon, пользователь добавляет в .env самостоятельно. Нужны права ресурса/объектов и редактирования важных данных для импорта |
+| WIALON_RESOURCE_ID | ID ресурса из npm run wialon:check. Для текущего подключения подтверждён 41177 — YUKTARI |
+| WIALON_API_URL | HTTPS Remote API своего сервера Wialon; для текущего подключения https://host.local3.wialon.host/wialon/ajax.html |
+| WIALON_IMPORT_URL | API импорта своего Logistics; https://logistics.local3.wialon.host/api/import |
+
+Проверка чтения и событий: npm run wialon:check -- --resource-id=41177 --events. Проверка не создаёт заявки и не меняет свойства объектов. Значения .env.example вымышлены; существующий .env не заменять.

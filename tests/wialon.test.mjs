@@ -1,0 +1,222 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { randomUUID } from 'node:crypto';
+import { createServer } from 'node:http';
+import { createApp } from '../src/app.js';
+import { createWialonClient, WialonError } from '../src/wialon/client.js';
+import { readWialonConfig } from '../src/wialon/config.js';
+import { createWialonIntegration } from '../src/wialon/integration.js';
+import { COMPATIBILITY_FIELD, mergeCompatibility, coordinates, unixTime, candidates, remoteAssignment, remoteReservations } from '../src/wialon/model.js';
+import { createStore } from '../src/bitrix/store.js';
+import { createPlanningService } from '../src/bitrix/service.js';
+import { assignmentError, findSlot } from '../public/js/planner.js';
+import { fixture, context } from './fixtures/crm.mjs';
+
+const config={...readWialonConfig({}),enabled:true,token:'fake-token',resourceId:'12345'};
+const master=(id,unit)=>({id,name:'Тестовый мастер '+id,bitrixUserId:String(unit),active:true,wialon:String(unit),reserve:true,directions:['81'],funnels:[],week:{3:{start:'09:00',end:'18:00'}},exceptions:{},routeOverrides:{}});
+const booking=(id='b1')=>({id,dealId:'101',date:'2026-11-25',actualStart:'09:00',position:'09:00',windowStart:'09:00',windowEnd:'12:00',duration:30,address:'Тестовый адрес',apartment:'5',comment:'Позвонить',years:'',route:'81',masterIds:[],masterId:'',status:'planned',syncState:'synced'});
+const deal={id:'101',client:'Тестовый клиент',phone:'Тестовый телефон',addressValue:'Тестовый адрес|53.9;27.5',products:[{name:'Тестовая услуга',quantity:2}]};
+async function setup(t){
+  const dir=await mkdtemp(join(tmpdir(),'yuktari-wialon-'));t.after(()=>rm(dir,{recursive:true,force:true}));
+  const store=createStore(dir),remote=[],units=[{id:101,nm:'Объект А',pflds:{}},{id:102,nm:'Объект Б',pflds:{7:{n:COMPATIBILITY_FIELD,v:JSON.stringify({other:'keep',unitRequirements:{values:['existing']}})}}}],calls=[];
+  const client={
+    async orders(){calls.push('orders');return structuredClone(remote);},async units(){return structuredClone(units);},async events(){return true;},
+    async importOrder(resourceId,payload){calls.push('import');remote.push({...structuredClone(payload),id:remote.length+1,uid:1000+remote.length,s:0});},
+    async call(method,input){calls.push(method);
+      if(method==='item/update_profile_field')units.find(u=>u.id===input.itemId).pflds={1:{n:input.n,v:input.v}};
+      else if(method==='order/update'){
+        const index=remote.findIndex(o=>o.id===input.id);
+        if(input.callMode==='delete')remote.splice(index,1);else remote[index]={...remote[index],...structuredClone(input)};
+      }else throw new Error('Unexpected method');
+    },
+  };
+  const integration=createWialonIntegration({config,store,portal:'test.invalid',client,autoStart:false});t.after(()=>integration.stop());
+  await store.transaction(async(s,p)=>{s.masters=[master('m1',101),master('m2',102)];s.bookings=[booking()];integration.capture(s,s.bookings[0],deal);await p(s);});
+  return {store,remote,units,calls,client,integration};
+}
+test('Wialon: HTTPS-конфигурация, координаты и часовой пояс без зависимости от хоста',()=>{
+  assert.throws(()=>readWialonConfig({WIALON_API_URL:'http://test.invalid'}));
+  assert.throws(()=>readWialonConfig({WIALON_IMPORT_URL:'https://test.invalid/?token=secret'}));
+  assert.throws(()=>readWialonConfig({WIALON_RESOURCE_ID:'abc'}));
+  assert.deepEqual(coordinates('Минск|53.9;27.5'),{y:53.9,x:27.5});
+  for(const s of ['Минск','Минск|0;0','Минск|91;28','Минск|;'])assert.equal(coordinates(s),null);
+  assert.equal(unixTime('2026-11-25','09:00'),Date.parse('2026-11-25T06:00:00Z')/1000);
+});
+test('Wialon: требования дополняются без удаления чужих меток и свойств',()=>{
+  const raw=JSON.stringify({other:{x:1},unitRequirements:{mode:'keep',values:['existing','ours']}});
+  const next=JSON.parse(mergeCompatibility(raw,'new',true));assert.deepEqual(next,{other:{x:1},unitRequirements:{mode:'keep',values:['existing','ours','new']}});
+  assert.deepEqual(JSON.parse(mergeCompatibility(JSON.stringify(next),'ours',false)).unitRequirements.values,['existing','new']);
+  for(const value of ['not json','[]','{"unitRequirements":{"values":"x"}}','{"unitRequirements":[]}'])assert.throws(()=>mergeCompatibility(value,'ours',true),{code:'WIALON_PROFILE_INVALID'});
+});
+test('Wialon: импорт передаёт поля, длительность в секундах и ограничения обоим объектам; повтор не создаёт дубликат',async t=>{
+  const f=await setup(t);await f.integration.flush();
+  assert.equal(f.remote.length,1);const o=f.remote[0];assert.equal(o.p.ut,1800);assert.equal(o.p.a,'Тестовый адрес, кв. / офис 5');assert.match(o.p.d,/Тестовая услуга × 2/);assert.equal(o.tf,unixTime('2026-11-25','09:00'));assert.equal(o.u,0);
+  assert.deepEqual(o.cmp.unitRequirements.values,[o.p.cid]);
+  for(const u of f.units)assert.ok(JSON.parse(Object.values(u.pflds)[0].v).unitRequirements.values.includes(o.p.cid));
+  assert.ok(JSON.parse(Object.values(f.units[1].pflds)[0].v).unitRequirements.values.includes('existing'));
+  assert.equal((await f.store.read()).bookings[0].wialon.status,'sent');await f.integration.flush();assert.equal(f.calls.filter(v=>v==='import').length,1);
+});
+test('Wialon: потеря ответа после создания восстанавливает связь чтением без повторного импорта',async t=>{
+  const f=await setup(t),original=f.client.importOrder;
+  f.client.importOrder=async(...args)=>{await original(...args);throw new WialonError('WIALON_IMPORT_UNCERTAIN','Нет ответа');};
+  await f.integration.flush();assert.equal((await f.store.read()).bookings[0].wialon.status,'uncertain');
+  await f.integration.pull();await f.integration.flush();assert.equal(f.remote.length,1);assert.equal(f.calls.filter(v=>v==='import').length,1);assert.equal((await f.store.read()).bookings[0].wialon.status,'sent');
+});
+test('Wialon: явное изменение отправляется в ту же заявку даже после фонового чтения старой версии',async t=>{
+  const f=await setup(t);await f.integration.flush();
+  await f.store.transaction(async(s,p)=>{s.bookings[0].comment='Новый комментарий';f.integration.capture(s,s.bookings[0],deal);await p(s);});
+  await f.integration.pull();assert.equal((await f.store.read()).wialonJobs[0].status,'queued');await f.integration.flush();
+  assert.equal(f.remote.length,1);assert.match(f.remote[0].p.d,/Новый комментарий/);assert.equal(f.calls.filter(v=>v==='import').length,1);
+});
+test('Wialon: потерянный ответ обновления подтверждается без изменения назначения',async t=>{
+  const f=await setup(t);await f.integration.flush();
+  await f.store.transaction(async(s,p)=>{s.bookings[0].comment='Изменено';f.integration.capture(s,s.bookings[0],deal);await p(s);});
+  const call=f.client.call;f.client.call=async(...args)=>{await call(...args);if(args[0]==='order/update')throw new WialonError('WIALON_UNAVAILABLE','Нет ответа');};
+  await f.integration.flush();assert.equal((await f.store.read()).bookings[0].wialon.status,'uncertain');await f.integration.pull();assert.equal((await f.store.read()).bookings[0].wialon.status,'sent');assert.equal(f.remote.length,1);
+});
+test('Wialon: неизвестный результат импорта не повторяется после перезапуска, редактирования и повторной проверки',async t=>{
+  const f=await setup(t);f.client.importOrder=async()=>{f.calls.push('import');throw new WialonError('WIALON_IMPORT_UNCERTAIN','Нет ответа');};
+  await f.integration.flush();f.integration.stop();
+  const next=createWialonIntegration({config,store:f.store,portal:'test.invalid',client:f.client,autoStart:false});t.after(()=>next.stop());
+  await f.store.transaction(async(s,p)=>{s.bookings[0].comment='Изменено';next.capture(s,s.bookings[0],deal);await p(s);});
+  await next.flush();await next.flush();assert.equal(f.calls.filter(v=>v==='import').length,1);assert.equal((await f.store.read()).bookings[0].wialon.status,'uncertain');
+  await assert.rejects(next.retry('b1'),{code:'WIALON_RETRY_DENIED'});
+});
+test('Wialon: назначение резервирует мастера до следующего подбора; снятие освобождает, ожидающие заявки не занимают',async t=>{
+  const f=await setup(t);await f.integration.flush();let s=await f.store.read();assert.equal(assignmentError('m1',{...booking('b2'),dealId:'102'},s),null);
+  Object.assign(f.remote[0],{u:101,s:1,p:{...f.remote[0].p,r:{id:5,vt:unixTime('2026-11-25','09:00')}}});
+  await f.integration.pull();s=await f.store.read();assert.deepEqual(s.bookings[0].masterIds,['m1']);assert.equal(s.bookings[0].assignmentSource,'wialon');assert.ok(assignmentError('m1',booking('b2'),s));assert.equal(assignmentError('m2',booking('b2'),s),null);
+  assert.ok(s.audit.some(a=>a.userId==='system:wialon' && a.action==='booking.wialon-assigned'));
+  f.remote[0].u=0;f.remote[0].s=0;f.remote[0].p.r=null;await f.integration.pull();s=await f.store.read();assert.deepEqual(s.bookings[0].masterIds,[]);assert.equal(assignmentError('m1',booking('b2'),s),null);
+});
+test('Wialon: конфликт маршрута не назначает мастера, но внешняя бронь уже исключает его для другой заявки',async t=>{
+  const f=await setup(t);await f.integration.flush();
+  await f.store.transaction(async(s,p)=>{s.masters[0].routeOverrides['2026-11-25']=['82'];await p(s);});
+  Object.assign(f.remote[0],{u:101,s:1,p:{...f.remote[0].p,r:{id:5,vt:unixTime('2026-11-25','09:00')}}});await f.integration.pull();
+  const s=await f.store.read();assert.deepEqual(s.bookings[0].masterIds,[]);assert.equal(s.bookings[0].wialon.status,'conflict');assert.match(s.bookings[0].wialon.message,/направление/);assert.ok(assignmentError('m1',{...booking('b2'),route:'82'},s));
+});
+test('Wialon: рабочее время, резерв, маршрут даты и занятость обязательны, воронки игнорируются',()=>{
+  const b=booking(),m=master('m1',101),s={masters:[m],bookings:[],reservations:[]};assert.equal(candidates(b,s).length,1);
+  m.routeOverrides[b.date]=['82'];assert.equal(candidates(b,s).length,0);
+  b.route='';assert.equal(candidates(b,s).length,1);m.reserve=false;assert.equal(candidates(b,s).length,0);
+  b.route='81';m.routeOverrides={};m.exceptions[b.date]=null;assert.equal(candidates(b,s).length,0);
+  delete m.exceptions[b.date];s.reservations=[{...booking('remote'),masterIds:['m1']}];assert.equal(candidates(b,s).length,0);
+  assert.throws(()=>remoteAssignment({u:101,p:{r:{vt:unixTime(b.date,'08:30')}}},b,s),{code:'WIALON_TIME_CONFLICT'});
+});
+test('Wialon: внешние заявки учитываются в стандартном подборе и проверке назначения',()=>{
+  const b=booking(),s={masters:[master('m1',101)],bookings:[],deals:[deal],routeOptions:[{id:'81'}]};
+  s.reservations=remoteReservations([{id:88,u:101,s:1,tf:unixTime(b.date,'09:00'),tt:unixTime(b.date,'12:00'),p:{}}],s,[]);
+  assert.ok(assignmentError('m1',b,s));assert.ok(findSlot(b,s).error);
+  assert.throws(()=>remoteReservations([{id:88,u:101,s:1,p:{}}],s,[]),{code:'WIALON_RESERVATION_UNKNOWN'});
+});
+test('Wialon: отсутствие координат или ID мастера блокирует экспорт, но сохраняет заявку приложения',async t=>{
+  const f=await setup(t);
+  await f.store.transaction(async(s,p)=>{f.integration.capture(s,s.bookings[0],{...deal,addressValue:'Без координат'});await p(s);});await f.integration.flush();assert.equal(f.remote.length,0);assert.equal((await f.store.read()).bookings[0].syncState,'synced');
+  await f.store.transaction(async(s,p)=>{s.masters[0].wialon='';f.integration.capture(s,s.bookings[0],deal);await p(s);});await f.integration.flush();assert.equal(f.remote.length,0);assert.equal((await f.store.read()).wialonJobs[0].code,'WIALON_MAPPING_REQUIRED');
+});
+test('Wialon: недоступное или повреждённое поле характеристик не перезаписывается и не допускает импорт',async t=>{
+  for(const field of [undefined,{1:{n:COMPATIBILITY_FIELD,v:'invalid-json'}},{1:{n:COMPATIBILITY_FIELD,v:'{}'},2:{n:COMPATIBILITY_FIELD,v:'{}'}}]){
+    const f=await setup(t);f.units[0].pflds=field;const original=structuredClone(f.units);
+    await f.integration.flush();assert.deepEqual(f.units,original);assert.equal(f.remote.length,0);assert.equal((await f.store.read()).bookings[0].wialon.status,'blocked');
+  }
+});
+test('Wialon: отменённая заявка не воскресает; построенный маршрут не переписывается принудительно',async t=>{
+  const f=await setup(t);await f.integration.flush();Object.assign(f.remote[0],{u:101,s:1,p:{...f.remote[0].p,r:{id:5,vt:unixTime('2026-11-25','09:00')}}});
+  await f.store.transaction(async(s,p)=>{s.bookings[0].status='cancelled';f.integration.capture(s,s.bookings[0],deal);await p(s);});await f.integration.flush();await f.integration.pull();
+  const s=await f.store.read();assert.equal(s.bookings[0].status,'cancelled');assert.equal(s.wialonJobs[0].code,'WIALON_ORDER_IN_ROUTE');assert.equal(f.calls.filter(v=>v==='order/update').length,0);assert.equal(f.remote.length,1);
+});
+test('Wialon: удалённая удалённо заявка не создаётся автоматически повторно',async t=>{
+  const f=await setup(t);await f.integration.flush();f.remote.length=0;
+  await f.store.transaction(async(s,p)=>{f.integration.invalidate(s);await p(s);});await f.integration.flush();assert.equal(f.calls.filter(v=>v==='import').length,1);assert.equal((await f.store.read()).wialonJobs[0].code,'WIALON_ORDER_MISSING');
+});
+test('Wialon: сохранение CRM запускает очередь после подтверждения, изменение даты CRM не отправляет новую заявку',async t=>{
+  const f=await setup(t),crm=fixture();f.integration.stop();
+  // Disable automatic network work, retain durable capture and fresh reads.
+  const service=createPlanningService({crm:crm.crm,store:f.store,wialon:f.integration});
+  await f.store.transaction(async(s,p)=>{s.bookings=[];s.wialonJobs=[];await p(s);});
+  crm.contacts.get('201')[crm.contactKeys.address]='Тестовый адрес|53.9;27.5';
+  const current=await crm.crm.getDeal('101',context);
+  await service.save({operationId:randomUUID(),expectedRevision:current.revision,draft:{...booking(),dealId:'101',address:current.address}},context);
+  let s=await f.store.read();assert.equal(s.wialonJobs.length,1);assert.equal(s.wialonJobs[0].status,'queued');assert.equal(s.bookings[0].syncState,'synced');
+  const before=structuredClone(s.wialonJobs);crm.deals.get('101')[crm.dealKeys.date]='2026-12-01';await service.calendar('2026-11-25',null,context);s=await f.store.read();assert.deepEqual(s.wialonJobs,before);assert.equal(s.bookings[0].date,'2026-11-25');
+});
+test('Wialon: сбой актуальной проверки останавливает создание до любой записи CRM',async t=>{
+  const f=await setup(t),crm=fixture();f.integration.stop();f.client.orders=async()=>{throw new WialonError('WIALON_UNAVAILABLE','Нет ответа');};
+  const service=createPlanningService({crm:crm.crm,store:f.store,wialon:f.integration}),current=await crm.crm.getDeal('101',context);
+  await assert.rejects(service.save({operationId:randomUUID(),expectedRevision:current.revision,draft:booking()},context),{code:'WIALON_UNAVAILABLE'});assert.equal(crm.writes.length,0);
+});
+test('Wialon: назначение во время медленного чтения CRM обнаруживается перед резервированием',async t=>{
+  const f=await setup(t),crm=fixture();f.integration.stop();
+  await f.store.transaction(async(s,p)=>{s.bookings=[];s.wialonJobs=[];s.masters=[master('m1',101)];await p(s);});
+  const current=await crm.crm.getDeal('101',context),getDeal=crm.crm.getDeal;
+  crm.crm.getDeal=async(...args)=>{
+    const result=await getDeal(...args);
+    f.remote.push({id:900,uid:900,u:101,s:1,tf:unixTime('2026-11-25','09:00'),tt:unixTime('2026-11-25','12:00'),p:{}});
+    return result;
+  };
+  const service=createPlanningService({crm:crm.crm,store:f.store,wialon:f.integration});
+  await assert.rejects(service.save({operationId:randomUUID(),expectedRevision:current.revision,assignedMasterId:'m1',draft:booking()},context),{code:'NO_CAPACITY'});
+  assert.equal(crm.writes.length,0);assert.equal((await f.store.read()).reservations[0].masterIds[0],'m1');
+});
+test('Wialon: запоздалый фоновый ответ не освобождает мастера после более свежей проверки',async t=>{
+  const f=await setup(t);let release,started;
+  const ready=new Promise(r=>{started=r;}),original=f.client.orders;
+  f.client.orders=async()=>{started();return new Promise(r=>{release=r;});};
+  const old=f.integration.pull();await ready;
+  f.client.orders=async()=>[{id:90,uid:90,u:101,s:1,tf:unixTime('2026-11-25','09:00'),tt:unixTime('2026-11-25','12:00'),p:{}}];
+  await f.store.transaction((s,p)=>f.integration.refreshState(s,p));
+  release([]);await old;
+  assert.equal((await f.store.read()).reservations.length,1);f.client.orders=original;
+});
+test('Wialon: конкурентные назначения одного объекта не назначают его двум заявкам',async t=>{
+  const f=await setup(t);await f.integration.flush();
+  await f.store.transaction(async(s,p)=>{const b={...booking('b2'),dealId:'102'};s.bookings.push(b);f.integration.capture(s,b,{...deal,id:'102'});await p(s);});await f.integration.flush();
+  for(const order of f.remote)Object.assign(order,{u:101,s:1,p:{...order.p,r:{id:5,vt:unixTime('2026-11-25','09:00')}}});
+  await Promise.all([f.integration.pull(),f.integration.pull()]);
+  const s=await f.store.read();assert.ok(s.bookings.filter(b=>b.masterIds.includes('m1')).length<=1);assert.equal(s.reservations.length,2);assert.ok(s.bookings.some(b=>b.wialon.status==='conflict'));
+});
+test('Wialon: изменение мастера вручную не отменяется старым событием, конфликт не меняет назначение',async t=>{
+  const f=await setup(t);await f.integration.flush();
+  await f.store.transaction(async(s,p)=>{Object.assign(s.bookings[0],{masterId:'m2',masterIds:['m2'],manualAssignment:true});await p(s);});
+  Object.assign(f.remote[0],{u:101,s:1,p:{...f.remote[0].p,r:{id:5,vt:unixTime('2026-11-25','09:00')}}});await f.integration.pull();
+  const s=await f.store.read();assert.deepEqual(s.bookings[0].masterIds,['m2']);assert.equal(s.wialonJobs[0].code,'WIALON_LOCAL_ASSIGNMENT');
+});
+test('Wialon: транспорт держит токен на сервере, события только будят чтение; методы проверки не пишут',async()=>{
+  const requests=[];let loginCount=0,readCount=0;
+  const fetchImpl=async(url,options={})=>{
+    requests.push({url:String(url),...options});if(String(url).includes('/avl_evts'))return Response.json({events:[{i:12345,t:'u',d:{u:999}}]});
+    const form=new URLSearchParams(options.body),svc=form.get('svc');
+    if(svc==='token/login'){loginCount++;return Response.json({eid:'fake-session-'+loginCount});}
+    if(svc==='core/update_data_flags')return Response.json([]);
+    if(svc==='core/search_item'){if(++readCount===1)return Response.json({error:1});return Response.json({item:{id:12345,orders:{}}});}
+    if(svc==='core/logout')return Response.json({error:0});
+    if(String(url).includes('/api/import'))return Response.json({parse:{ok:1,error:0},save:{ok:1,error:0},detail:{errors_count:0}});
+    throw new Error('Unexpected request');
+  };
+  const client=createWialonClient({...config,fetchImpl,readOnly:true});await client.orders('12345');assert.equal(loginCount,2);assert.equal(await client.events('12345'),true);assert.equal(await client.events('12345'),true);
+  await assert.rejects(client.call('order/update',{}),{code:'WIALON_METHOD_DENIED'});await assert.rejects(client.importOrder('12345',{}),{code:'WIALON_METHOD_DENIED'});await client.logout();
+  assert.ok(requests.every(r=>!r.url.includes('fake-token')));
+});
+test('Wialon API: занятость доступна разрешённым разделам, объекты и повтор только админу; CSRF обязателен',async t=>{
+  const f=await setup(t),crm=fixture();f.integration.stop();let actor=context;
+  await f.store.transaction(async(s,p)=>{s.access=[{userId:'77',role:'master',sections:['booking']}];await p(s);});
+  const app=createApp({portal:context.portal,mode:'bitrix',appUrl:'https://test.invalid',dataDir:'unused'},{crm:crm.crm,store:f.store,wialon:f.integration,authenticate:async()=>actor});
+  const server=createServer(app);await new Promise(r=>server.listen(0,'127.0.0.1',r));t.after(()=>new Promise(r=>{server.close(r);server.closeAllConnections();}));const base='http://127.0.0.1:'+server.address().port;
+  actor={...context,id:'77',isAdmin:false};let response=await fetch(base+'/api/wialon/availability');assert.equal(response.status,200);assert.ok(!(await response.text()).includes('fake-token'));
+  response=await fetch(base+'/api/wialon/units');assert.equal(response.status,403);
+  response=await fetch(base+'/api/wialon/bookings/b1/retry',{method:'POST',headers:{'Content-Type':'application/json',Origin:'https://test.invalid','X-Requested-With':'yuktari-planner'},body:'{}'});assert.equal(response.status,403);
+  actor=context;response=await fetch(base+'/api/wialon/bookings/b1/retry',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});assert.equal(response.status,403);assert.equal((await response.json()).error.code,'CSRF_REJECTED');
+  response=await fetch(base+'/api/wialon/units');assert.equal(response.status,200);const units=await response.json();assert.deepEqual(units.data,[{id:'101',name:'Объект А'},{id:'102',name:'Объект Б'}]);assert.ok(!JSON.stringify(units).includes('pflds'));
+  actor={...context,id:'78',isAdmin:false};response=await fetch(base+'/api/wialon/availability');assert.equal(response.status,403);
+});
+test('Wialon: записывающие методы не повторяются при истёкшей сессии, ошибки не раскрывают ответы сервера',async()=>{
+  let writes=0,logins=0;const client=createWialonClient({...config,fetchImpl:async(url,options)=>{
+    const form=new URLSearchParams(options.body),svc=form.get('svc');
+    if(svc==='token/login'){logins++;return Response.json({eid:'fake-session'});}
+    writes++;return Response.json({error:1,reason:'secret upstream details'});
+  }});
+  await assert.rejects(client.call('order/update',{}),error=>error.code==='WIALON_1' && !error.message.includes('secret'));assert.equal(writes,1);assert.equal(logins,1);
+});

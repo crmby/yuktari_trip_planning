@@ -1,5 +1,5 @@
 import {setupSchedule} from './schedule.js';
-import { FUNNELS, ROUTES, STATUSES, DEMO_DATE, minutes, time, validDate, shiftFor, conflicts, findSlot, createDemoState, migrateDemoState, masterIds, routesFor,assignmentError,assignmentStatus,assignmentOptions } from './planner.js';
+import { FUNNELS, ROUTES, STATUSES, DEMO_DATE, minutes, time, validDate, shiftFor, conflicts, findSlot, createDemoState, migrateDemoState, masterIds, routesFor,assignmentError,assignmentStatus,assignmentOptions,eligible } from './planner.js';
 
 import { api, runtime } from './bridge.js';
 import { createPicker } from './picker.js';
@@ -23,6 +23,22 @@ const routeLabel = id => routeOptions().find(r => r.id === id)?.label || id || '
 let pendingSync = null, dealResults = [], employeeResults = [], calendarCursor = null, calendarLoading = false;
 let formReassigning=false;
 const cancellingBookings=new Set();
+let wialonChecking=false,wialonReady=false,wialonMessage='Проверяем занятость Wialon…';
+const wialonBlocked=()=>live && runtimeInfo.wialon?.enabled && !wialonReady;
+async function refreshWialon(){
+  if(!live || !runtimeInfo.wialon?.enabled || runtimeInfo.error || wialonChecking || !canView('booking') && !canView('sheet'))return;
+  wialonChecking=true;
+  try{
+    const data=await api('/wialon/availability');
+    if(data.revision>=state.revision){
+      state.reservations=data.reservations;state.revision=data.revision;
+      for(const row of data.assignments){const booking=state.bookings.find(b=>b.id===row.id);if(booking)Object.assign(booking,row);}
+    }
+    wialonReady=true;wialonMessage='';
+    if(currentView==='sheet')renderSheet();
+  }catch(error){wialonReady=false;wialonMessage=error.message;}
+  finally{wialonChecking=false;if(currentView==='booking')updateAvailability();if($('#assign-dialog').open)assignmentChoices();}
+}
 
 
 function notify(message, error = false) {
@@ -121,6 +137,11 @@ function masterNames(ids){return ids.map(id=>state.masters.find(m=>m.id===id)?.n
 function productsNotice(deal){return deal.productsUnavailable ? '<p class="inline-error" role="status">Услуги сделки №'+escape(deal.id)+' временно недоступны ('+escape(deal.productsErrorCode || 'BITRIX_TIMEOUT')+'). Повторите загрузку.</p>' : '';}
 function candidateSummary(b){
   if(masterIds(b).length)return '';
+  if(wialonBlocked())return '<span class="conflict-text">'+escape(wialonMessage)+'</span>';
+  if(live && runtimeInfo.wialon?.enabled && b.id){
+    const masters=state.masters.filter(m=>eligible(m,b) && !assignmentError(m.id,b,state)),day=masters.filter(m=>b.route && m.routeOverrides?.[b.date]?.includes(b.route)).map(m=>m.id);
+    b={...b,candidateIds:masters.map(m=>m.id),dayRouteMasterIds:day,settingsMasterIds:masters.filter(m=>!day.includes(m.id)).map(m=>m.id)};
+  }
   if(b.dayRouteMasterIds?.length)return '<div class="candidate-list"><strong class="candidate-heading day-candidates">Мастера по маршрутам на этот день</strong><span>'+escape(masterNames(b.dayRouteMasterIds))+'</span><strong class="candidate-heading settings-candidates">Подходящие мастера по графику и маршрутам</strong><span>'+escape(masterNames(b.settingsMasterIds || []) || 'Нет')+'</span></div>';
   return '<div class="candidate-list"><strong class="candidate-heading settings-candidates">Подходящие мастера по графику и маршрутам</strong><span>'+escape(masterNames(b.candidateIds || []) || 'Нет подходящих мастеров')+'</span></div>';
 }
@@ -137,7 +158,7 @@ function bookingRow(b, index) {
     <td>${escape(b.address || 'Адрес не указан')}${b.apartment ? `<span class="cell-detail">Кв. / офис ${escape(b.apartment)}</span>` : ''}</td><td>${escape(deal.phone || '—')}</td>
     <td>${productsNotice(deal)}${deal.products.map(p => `<div class="cell-product">${escape(p.name)}<span class="cell-detail">${escape(p.quantity ?? 1)} × ${money(p.price, p.currency)}</span></div>`).join('')}<span class="cell-detail">Работа: ${b.duration} мин.</span></td>
     <td><span class="cell-window">${b.windowStart && b.windowEnd?escape(b.windowStart)+'–'+escape(b.windowEnd):'Окно приезда не указано'}</span><div class="cell-comment">${escape(b.comment || 'Без дополнительных пожеланий')}</div>${Number.isFinite(minutes(b.actualStart))?`<span class="cell-detail">${assignmentStatus(b)==='assigned'?'Резерв мастера':'Время выезда'}: ${escape(b.actualStart)}–${time(minutes(b.actualStart) + b.duration)}</span>`:''}</td>
-    <td><span class="cell-title">${escape(master?.name || 'Не назначен')}</span><span class="assignment-status ${assignmentStatus(b)}"><span class="status-dot" aria-hidden="true"></span>${assignmentStatus(b)==='assigned'?'Мастер назначен':'Ожидает назначения'}</span>${candidateSummary(b)}${errors.map(error => `<span class="conflict-text">${escape(error)}</span>`).join('')}</td>
+    <td><span class="cell-title">${escape(master?.name || 'Не назначен')}</span><span class="assignment-status ${assignmentStatus(b)}"><span class="status-dot" aria-hidden="true"></span>${assignmentStatus(b)==='assigned'?'Мастер назначен':'Ожидает назначения'}</span>${candidateSummary(b)}${b.wialon?`<span class="cell-detail ${['blocked','conflict','uncertain'].includes(b.wialon.status)?'conflict-text':''}">Wialon: ${escape(b.wialon.message || b.wialon.status)}</span>${runtimeInfo.canManage && ['blocked','conflict'].includes(b.wialon.status)?`<button class="text-link" type="button" data-wialon-retry="${escape(b.id)}">Повторить проверку Wialon</button>`:''}`:''}${errors.map(error => `<span class="conflict-text">${escape(error)}</span>`).join('')}</td>
     <td><div class="row-actions">${b.status!=='cancelled'?`<button class="button small" type="button" data-assign="${escape(b.id)}">${masterIds(b).length?'Переназначить мастера':'Назначить мастера'}</button><button class="button small danger" type="button" data-cancel="${escape(b.id)}">Отменить выезд</button>`:'Отменён'}</div></td></tr>`;
 }
 function renderSheet() {
@@ -181,6 +202,10 @@ function renderDealInfo() {
   $('#deal-info').innerHTML = deal ? `<p><strong>${escape(deal.client)}</strong> · ${escape(deal.phone || '')}</p><p class="muted">${escape(funnelLabel(deal))}</p>${productsNotice(deal)}<ul class="product-list">${deal.products.map(p => `<li><span>${escape(p.name)} × ${escape(p.quantity ?? 1)}</span><span>${money(p.price, p.currency)}</span></li>`).join('')}</ul>` : '';
 }
 function updateAvailability() {
+  if(wialonBlocked()){
+    options($('#booking-assignee'),[],'Проверка занятости Wialon');$('#save-booking').disabled=true;
+    $('#availability-result').textContent=wialonMessage;return;
+  }
   const selected=$('#booking-assignee').value;
   const result = findSlot(draftFromForm(), state, editingBooking);
   const draft=draftFromForm(),choices=assignmentOptions({...draft,actualStart:result.actualStart || draft.windowStart},state,editingBooking);
@@ -201,12 +226,14 @@ $('#booking-reassign').addEventListener('click',()=>{formReassigning=true;update
 let assigningBooking=null;
 function assignmentChoices(){
  const b=state.bookings.find(b=>b.id===assigningBooking);if(!b)return;
+ $('#assign-form button[type="submit"]').disabled=wialonBlocked();
+ if(wialonBlocked()){options($('#assign-master'),[],wialonMessage);return;}
  const candidates=assignmentOptions(b,state);
  options($('#assign-master'),candidates.map(m=>({value:m.id,label:m.name})),'Ожидает назначения — снять мастера');
 }
 async function openAssignment(id){
  try{
-  if(live)await loadLiveCalendar();
+  if(live){await loadLiveCalendar();await refreshWialon();}
   const b=state.bookings.find(b=>b.id===id);if(!b)return;
   assigningBooking=id;assignmentChoices();
   const assigned=masterIds(b)[0];if(assigned && [...$('#assign-master').options].some(o=>o.value===assigned))$('#assign-master').value=assigned;
@@ -363,7 +390,14 @@ function openMaster(id = null) {
   syncMasterChecks();syncMasterSource();
   $('#master-dialog-title').textContent = master ? 'Редактирование мастера' : 'Новый мастер';
   $('#master-error').hidden = true; $('#master-dialog').showModal();
+  $('#load-wialon-units').hidden=!live || !runtimeInfo.wialon?.enabled;
 }
+$('#load-wialon-units').addEventListener('click',async event=>{
+  const button=event.currentTarget;button.disabled=true;
+  try{const units=await api('/wialon/units');$('#wialon-units').innerHTML=units.map(u=>'<option value="'+escape(u.id)+'">'+escape(u.name)+'</option>').join('');notify('Объекты Wialon загружены. Выберите ID в поле сопоставления.');}
+  catch(error){$('#master-error').textContent=error.message;$('#master-error').hidden=false;}
+  finally{button.disabled=false;}
+});
 function renderSchedule(){scheduleUI.render();}
 function renderAll() { renderSelectors(); renderSheet(); renderMasters(); renderSchedule(); if (currentView === 'booking') { renderDealInfo(); updateAvailability(); } }
 
@@ -375,6 +409,7 @@ document.addEventListener('click', event => {
   if (button.dataset.edit) editBooking(button.dataset.edit);
   if(button.dataset.assign)openAssignment(button.dataset.assign);
   if(button.dataset.cancel)cancelFromSheet(button.dataset.cancel);
+  if(button.dataset.wialonRetry){button.disabled=true;void api('/wialon/bookings/'+encodeURIComponent(button.dataset.wialonRetry)+'/retry',{}).then(()=>{notify('Повторная проверка Wialon запущена.');return refreshWialon();}).catch(error=>notify(error.message,true)).finally(()=>{button.disabled=false;});}
   if(button.dataset.closeDialog)$('#'+button.dataset.closeDialog).close();
   if (button.dataset.master) openMaster(button.dataset.master);
   if(button.dataset.masterDelete)confirmDeleteMaster(button.dataset.masterDelete);
@@ -392,6 +427,7 @@ $('#booking-deal').addEventListener('change', async () => {
 });
 form.addEventListener('submit', async event => {
   event.preventDefault(); const draft = draftFromForm();
+  if(wialonBlocked()){notify(wialonMessage,true);return;}
   if (await commit(next => {
     if (next.bookings.some(b => b.dealId === draft.dealId && b.status !== 'cancelled' && b.id !== editingBooking)) throw new Error('В этой сделке уже есть активный выезд. Откройте его для переноса.');
     const chosen=$('#booking-assignee').value;
@@ -626,6 +662,8 @@ async function initializeRuntime() {
     $('#mode-badge').textContent = runtimeInfo.error ? 'Данные недоступны' : live ? 'Битрикс24' : 'Тестовая версия';
     $('#reset-demo').hidden = live;
     $('#refresh-references').hidden = !live;
+    $('#open-logistics').hidden=!live || !runtimeInfo.wialon?.enabled;
+    if(runtimeInfo.wialon?.logisticsUrl)$('#open-logistics').href=runtimeInfo.wialon.logisticsUrl;
     $('#refresh-calendar').hidden = true;
     $('#city-filter').closest('label').hidden = true;
     if (live) {
@@ -639,8 +677,10 @@ async function initializeRuntime() {
     }
     renderSelectors();
     $('#route-filter').value = '';
+    wialonReady=false;wialonMessage='Проверяем занятость Wialon…';
     renderAll(); resetBooking();
     applyAccess();
+    if(!runtimeInfo.error && runtimeInfo.wialon?.enabled)await refreshWialon();
     if (!runtimeInfo.error && contextId && live && canView('booking')) {
       $('#deal-search').readOnly = true; $('#booking-deal').disabled = true;
       await loadLiveDeal(contextId);
@@ -670,6 +710,7 @@ const scheduleUI=setupSchedule({saveCalendar,state:()=>state,canManage:()=>!live
 renderAll(); resetBooking();
 void initializeRuntime();
 setInterval(() => { if (live && currentView === 'sheet' && document.visibilityState==='visible' && !calendarLoading && !document.querySelector('dialog[open]')) loadLiveCalendar(); }, 15000);
+setInterval(()=>{if(document.visibilityState==='visible')void refreshWialon();},2000);
 // Active forms also need Gateway requests; calendar refresh only covers the sheet.
 let lastActivity = Date.now();
 for (const event of ['pointerdown','keydown','input']) document.addEventListener(event, () => { lastActivity = Date.now(); }, {passive:true});

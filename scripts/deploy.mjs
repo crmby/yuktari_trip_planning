@@ -86,14 +86,14 @@ try {
     }
     const dataDir = '/opt/data/yuktari-trip-planning';
     const runtimeEnv = { NODE_ENV:'production',HOST:'0.0.0.0',PORT:'3000',B24_DOMAIN:portal,APP_MODE:mode,DATA_DIR:dataDir };
-    for (const name of ['VIBE_APP_KEY','APP_URL','PLANNER_MANAGER_IDS','B24_ROUTE_IBLOCK_ID']) if (process.env[name]) runtimeEnv[name] = process.env[name];
+    for (const name of ['VIBE_APP_KEY','APP_URL','PLANNER_MANAGER_IDS','B24_ROUTE_IBLOCK_ID','WIALON_ENABLED','WIALON_TOKEN','WIALON_RESOURCE_ID','WIALON_API_URL','WIALON_IMPORT_URL']) if (process.env[name]) runtimeEnv[name] = process.env[name];
     const form = new FormData();
     form.set('archive', new Blob([readFileSync(archive)], { type: 'application/gzip' }), 'app.tar.gz');
     for (const [name, value] of Object.entries({
       runtime: 'node20', install: 'cd /opt/app && npm ci --omit=dev',
       start: 'cd /opt/app && node src/server.js', port: '3000', cleanDeploy: 'true',
       displayName: 'Планирование выездов', description: 'Планирование выездов сотрудников Юктари',
-      changelog: process.env.DEPLOY_CHANGELOG || 'Новые статусы и выбор мастера: резерв только после назначения. Циклы 5/2 и 2/2, редактирование дней и маршрутов календаря, резервные мастера.',
+      changelog: process.env.DEPLOY_CHANGELOG || 'Интеграция Wialon Logistics: отправка заявок с подходящими объектами, возврат назначений и актуальная проверка занятости мастеров.',
       env: JSON.stringify(runtimeEnv), dataDirs: JSON.stringify([dataDir]),
     })) form.set(name, value);
     if (catalogChoice !== undefined) form.set('showInBitrix24',String(catalogChoice));

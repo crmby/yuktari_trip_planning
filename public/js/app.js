@@ -266,7 +266,7 @@ function fillBooking(values) {
   form.reset();
   for (const [name, value] of Object.entries(values)) {
     const control = field(name);
-    if (control) { if (control.type === 'checkbox') control.checked = Boolean(value); else control.value = name==='duration' && (value==null || value==='') ? 30 : value; }
+    if (control) { if (control.type === 'checkbox') control.checked = Boolean(value); else control.value = value ?? ''; }
   }
   if(live && values.dealId){const d=state.deals.find(d=>d.id===values.dealId);$('#deal-search').value=d ? '№'+d.id+' · '+(d.title||d.client) : '';}
   renderDealInfo(); updateAvailability();
@@ -506,7 +506,7 @@ async function loadLiveDeal(id) {
     editingBooking = booking?.status !== 'cancelled' ? booking?.id || null : null;
     fillBooking({ ...deal, dealId: deal.id, date: booking?.date || deal.date || $('#sheet-date').value,
       windowStart: deal.windowStart || '09:00', windowEnd: deal.windowEnd || '12:00',
-      position: booking?.position || '09:00', duration: deal.duration || '',assignedMasterId:masterIds(booking || {})[0] || '' });
+      position: booking?.position || '09:00', duration: editingBooking ? booking.duration : '',assignedMasterId:masterIds(booking || {})[0] || '' });
     $('#booking-title').textContent = `Выезд по сделке №${deal.id}`;
     $('#save-booking').textContent = booking && booking.status !== 'cancelled' ? 'Сохранить изменения' : 'Подтвердить запись';
 

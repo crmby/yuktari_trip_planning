@@ -15,7 +15,7 @@ function setup(){
     {...structuredClone(base),id:'empty',funnels:[],directions:['Светлогорск']},
   ];
   const deal={...state.deals[0],id:'test',funnel:0};state.deals=[deal];
-  const draft={dealId:'test',funnel:'0',date:'2026-12-09',route:'Светлогорск',position:'09:00',actualStart:'09:00',windowStart:'09:00',windowEnd:'09:30',duration:30,address:'Адрес',years:'',lat:'',lon:''};
+  const draft={dealId:'test',funnel:'0',date:'2026-12-09',route:'Светлогорск',position:'09:00',actualStart:'09:00',windowStart:'09:00',windowEnd:'09:30',duration:30,address:'Адрес',installationDate:'',lat:'',lon:''};
   return {state,deal,draft};
 }
 test('физлица ID 0: график, маршрут дня вместо настроек и воронка одинаковы во всех списках',()=>{
@@ -40,11 +40,11 @@ test('без направления: только резерв, график и 
   const {state,draft}=setup();draft.route='';
   state.masters.forEach(m=>{m.reserve=['legal','off','empty'].includes(m.id);});
   state.masters.find(m=>m.id==='empty').directions=[];
-  assert.deepEqual(findSlot(draft,state).masterIds,['empty','legal']);
+  assert.match(findSlot(draft,state).error,/маршрут/);
   assert.deepEqual(assignmentOptions(draft,state).map(m=>m.id),['legal','empty']);
   assert.deepEqual(candidates(draft,state).map(m=>m.id),['legal','empty']);
   state.bookings=[{...draft,id:'busy',masterIds:['legal'],status:'planned'}];
-  assert.deepEqual(findSlot(draft,state).masterIds,['empty']);
+  assert.match(findSlot(draft,state).error,/маршрут/);
 });
 test('возврат Wialon проверяет воронку, а для заявки без направления допускает рабочий резерв',()=>{
   const {state,draft}=setup();state.masters[0].wialon='101';state.masters[0].reserve=true;

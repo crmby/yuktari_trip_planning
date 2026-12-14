@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import { CONTACT_FIELDS, DEAL_FIELDS, PLANNING_FUNNEL_IDS, normalizeField } from './fields.js';
+import { CONTACT_FIELDS, DEAL_FIELDS, PLANNING_FUNNEL_IDS, normalizeField, ADDRESS_FALLBACK_FIELDS } from './fields.js';
 import { AppError, requireId } from './errors.js';
 import { mapConcurrent } from './concurrency.js';
 
@@ -30,7 +30,7 @@ function bindFields(schema, mapping) {
   return result;
 }
 export function snapshotRevision(deal, contact, mapping) {
-  return createHash('sha256').update(JSON.stringify({ contactId: String(contact.id), contact: Object.values(mapping.contact).map(f => contact[f.key] ?? null), deal: Object.values(mapping.deal).map(f => deal[f.key] ?? null) })).digest('hex');
+  return createHash('sha256').update(JSON.stringify({ contactId: String(contact.id), fallback:Object.values(mapping.fallback || {}).map(key=>contact[key] ?? null), contact: Object.values(mapping.contact).map(f => contact[f.key] ?? null), deal: Object.values(mapping.deal).map(f => deal[f.key] ?? null) })).digest('hex');
 }
 export function createCrm(call, { routeIblockId = '', referenceStore } = {}) {
   const cache = new Map(), inflight = new Map();
@@ -40,11 +40,11 @@ export function createCrm(call, { routeIblockId = '', referenceStore } = {}) {
     if(inflight.has(key)) { const value=await inflight.get(key); if(!refresh)return value; }
     if(!refresh) {
       const saved=referenceStore ? (await referenceStore.read()).referenceCaches?.[key] : cache.get(key);
-      if(saved?.version===1)return saved.value;
+      if(saved?.version===2)return saved.value;
       if(inflight.has(key))return inflight.get(key);
     }
     const task=(async()=>{
-      const value=await load(),entry={version:1,updatedAt:new Date().toISOString(),value};
+      const value=await load(),entry={version:2,updatedAt:new Date().toISOString(),value};
       if(referenceStore) await referenceStore.transaction(async(state,persist)=>{
         state.referenceCaches ||= {};delete state.referenceCaches[key];state.referenceCaches[key]=entry;
         const keys=Object.keys(state.referenceCaches);
@@ -71,7 +71,7 @@ export function createCrm(call, { routeIblockId = '', referenceStore } = {}) {
     const [deal, contact, fields, categories] = await Promise.all([
       api('/deals/fields', context), api('/contacts/fields', context), api('/userfields/contacts', context), categoriesFor(context),
     ]);
-    const mapping = { deal: bindFields(deal.data, DEAL_FIELDS), contact: bindFields(contact.data, CONTACT_FIELDS) };
+    const mapping = { deal: bindFields(deal.data, DEAL_FIELDS), contact: bindFields(contact.data, CONTACT_FIELDS), fallback:Object.fromEntries(Object.entries(ADDRESS_FALLBACK_FIELDS).map(([property,code])=>[property,Object.keys(contact.data.fields || {}).find(key=>normalizeField(key)===normalizeField(code))])) };
     const field = asArray(fields.data).find(f => normalizeField(f.fieldName) === normalizeField(CONTACT_FIELDS.route));
     const settings = field?.settings || {};
     const iblockId = requireId(routeIblockId || settings.IBLOCK_ID || settings.iblockId, 'инфоблока маршрутов (настройки поля контакта)');
@@ -128,9 +128,9 @@ export function createCrm(call, { routeIblockId = '', referenceStore } = {}) {
       id: requireId(deal.id), title: scalar(deal.title), contactId: requireId(contact.id), funnel: funnel.id, funnelName: funnel.name,
       type: Number(deal.companyId) > 0 ? 'company' : 'individual',
       client: [contact.lastName, contact.name, contact.secondName].filter(Boolean).join(' ') || scalar(deal.title),
-      phone: scalar(contact.phone), address: scalar(c('address')).split('|')[0].trim(), addressValue:scalar(c('address')), apartment: scalar(c('apartment')), route: routeId,
+      phone: scalar(contact.phone), address: scalar(c('address')).split('|')[0].trim() || ['city','street','house'].map(key=>scalar(contact[meta.fallback?.[key]])).filter(Boolean).join(', '), addressValue:scalar(c('address')), apartment: scalar(c('apartment')), route: routeId,
       date: crmDate(d('date')), windowStart: crmTime(d('windowStart')), windowEnd: crmTime(d('windowEnd')),
-      duration: Number(d('duration')) || 30, comment: scalar(d('comment')), years: scalar(d('years')),
+      duration: Number(d('duration')) || 30, comment: scalar(d('comment')), installationDate: crmDate(c('installationDate')),
       products: products.map(p => ({ name: scalar(p.productName), price: Number(p.price) || 0, quantity: Number(p.quantity) || 1, currency: scalar(deal.currency) })),
       productsUnavailable:raw.productsUnavailable===true,
       productsErrorCode:raw.productsErrorCode || '',
@@ -208,9 +208,9 @@ export function createCrm(call, { routeIblockId = '', referenceStore } = {}) {
 
   function fieldValue(field, value, draft, property) {
     const type = field.type;
-    if (value === '' && ['date', 'windowStart', 'windowEnd'].includes(property)) return field.nullable === true ? null : '';
+    if (value === '' && ['date', 'installationDate', 'windowStart', 'windowEnd'].includes(property)) return field.nullable === true ? null : '';
     if (property === 'route') return value==='' ? (field.multiple ? [] : field.nullable===true ? null : '') : field.multiple ? [Number(value)] : Number(value);
-    if (property === 'date') return type === 'datetime' ? `${value}T00:00:00+03:00` : value;
+    if (property === 'date' || property === 'installationDate') return type === 'datetime' ? `${value}T00:00:00+03:00` : value;
     if (['windowStart', 'windowEnd'].includes(property)) return type === 'datetime' ? `${draft.date}T${value}:00+03:00` : value;
     if (['integer', 'double', 'number', 'float'].includes(type)) return value === '' ? null : Number(value);
     if (field.multiple === true) return value === '' ? [] : [String(value)];

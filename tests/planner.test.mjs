@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createDemoState, findSlot, conflicts, shiftFor, validateDraft, addDays, migrateDemoState } from '../public/js/planner.js';
 
 function draft(overrides = {}) {
-  return { dealId: '90008', date: '2026-11-25', route: 'Светлогорск', address: 'Тестовый адрес', city: 'Жлобин', apartment: '', years: '3', lat: '', lon: '', position: '13:00', windowStart: '14:00', windowEnd: '16:00', duration: 30, ...overrides };
+  return { dealId: '90008', date: '2026-11-25', route: 'Светлогорск', address: 'Тестовый адрес', city: 'Жлобин', apartment: '', installationDate: '2023-05-10', lat: '', lon: '', position: '13:00', windowStart: '14:00', windowEnd: '16:00', duration: 30, ...overrides };
 }
 test('позиция строки независима от клиентского окна и реального резерва', () => {
   const state = createDemoState();

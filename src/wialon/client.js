@@ -1,5 +1,5 @@
 const READ_METHODS = new Set(['core/search_items', 'core/search_item', 'core/update_data_flags']);
-const WRITE_METHODS = new Set(['item/update_profile_field', 'order/update']);
+const WRITE_METHODS = new Set(['item/update_profile_field', 'order/update', 'order/route_update']);
 
 export class WialonError extends Error {
   constructor(code, message) { super(message); this.code = code; }

@@ -24,7 +24,7 @@ async function setup(t) {
 }
 async function input(f,id='101') {
   const deal=await f.crm.getDeal(id,context);
-  return {operationId:randomUUID(),expectedRevision:deal.revision,draft:{...deal,dealId:id,date:'2026-11-25',windowStart:'09:00',windowEnd:'10:00',duration:60,route:'81',address:'Новый адрес',apartment:'25',years:'4',comment:'Позвонить перед приездом'}};
+  return {operationId:randomUUID(),expectedRevision:deal.revision,draft:{...deal,dealId:id,date:'2026-11-25',windowStart:'09:00',windowEnd:'10:00',duration:60,route:'81',address:'Новый адрес',apartment:'25',installationDate:'2022-05-10',comment:'Позвонить перед приездом'}};
 }
 
 test('дата ручного выезда не меняется и выезд не исчезает после изменения или очистки даты в CRM',async t=>{
@@ -179,11 +179,7 @@ test('воронка для подбора берётся из CRM, подмен
  const saved=await f.service.save({...await input(f),assignedMasterId:'m1'},context);
  assert.deepEqual(saved.booking.masterIds,['m1']);assert.equal((await f.store.read()).bookings[0].funnel,'0');
 });
-test('при отсутствии направления сервер разрешает резервного мастера независимо от воронки',async t=>{
- const f=await setup(t);await f.store.transaction(async(s,p)=>{s.masters[0].funnels=['6'];s.masters[0].directions=[];s.masters[0].reserve=true;await p(s);});
- const request=await input(f);request.draft.route='';
- const saved=await f.service.save({...request,assignedMasterId:'m1'},context);assert.deepEqual(saved.booking.masterIds,['m1']);
-});
+test('без выбранного направления сервер запрещает новую заявку даже резервному мастеру',async t=>{const f=await setup(t),request=await input(f);request.draft.route='';await assert.rejects(f.service.save(request,context),{code:'INVALID_BOOKING'});assert.equal(f.writes.length,0);});
 
 test('заполненная дата CRM больше не создаёт строку и не вызывает чтение сделок пустого дня',async t=>{
  const f=await setup(t);f.deals.get('101')[f.dealKeys.date]='2026-11-25';f.contacts.get('201')[f.contactKeys.address]='';
@@ -215,13 +211,13 @@ test('2/7: сервер не пишет CRM без адреса, длитель�
  assert.equal(f.writes.length,0);assert.equal((await f.store.read()).bookings.length,0);
 });
 
-test('8/10/11: графики и маршруты дат сохраняются, резерв используется без маршрута и пустое поле не превращается в 0',async t=>{
+test('8/10/11: графики и маршруты дат сохраняются, пустой маршрут отклоняется без записи в контакт',async t=>{
  const f=await setup(t);let state=await f.store.read();
  let result=await f.service.settings({revision:state.revision,masters:[{...state.masters[0],reserve:true,directions:['82'],scheduleRules:[{mode:'2/2',startDate:'2026-11-25',start:'09:00',end:'18:00'}],routeOverrides:{'2026-11-25':['81'],'2026-11-26':['81']}}]},context);
  assert.equal(result.masters[0].reserve,true);assert.equal(result.masters[0].scheduleRules[0].mode,'2/2');
  let saved=await f.service.save(await input(f),context);assert.deepEqual(saved.booking.dayRouteMasterIds,['m1']);assert.deepEqual(saved.booking.masterIds,[]);
- const blank=await input(f,'102');blank.draft.route='';saved=await f.service.save(blank,context);
- assert.equal(saved.deal.route,'');assert.equal(f.contacts.get('202')[f.contactKeys.route],'');assert.deepEqual(saved.booking.candidateIds,['m1']);
+ const blank=await input(f,'102');blank.draft.route='';await assert.rejects(f.service.save(blank,context),{code:'INVALID_BOOKING'});
+ assert.equal(f.contacts.get('202')[f.contactKeys.route],81);
  state=await f.store.read();await assert.rejects(f.service.settings({revision:state.revision,masters:[{...state.masters[0],routeOverrides:{'bad':['81']}}]},context),{code:'INVALID_DAY_ROUTES'});
  await assert.rejects(f.service.settings({revision:state.revision,masters:[{...state.masters[0],scheduleRules:[{mode:'2/2',startDate:'2026-11-25',start:'18:00',end:'09:00'}]}]},context),{code:'INVALID_SCHEDULE'});
 });
@@ -322,8 +318,8 @@ test('старые группы преобразуются в личные на�
 
 test('список прав включает мастеров по умолчанию, сохранение ограничивает реальный доступ и переживает перечитывание',async t=>{
  const f=await setup(t),master={...context,id:'8',isAdmin:false};
- let list=await f.service.accessList(context);assert.equal(list.entries.find(row=>row.userId==='8').role,'admin');
- assert.equal((await f.service.authorize(master,'/api/settings')).appAccess.role,'admin');
+ let list=await f.service.accessList(context);assert.equal(list.entries.find(row=>row.userId==='8').role,'master');
+ await assert.rejects(f.service.authorize(master,'/api/settings'),{code:'APP_ADMIN_REQUIRED'});
  const saved=await f.service.saveAccess({revision:list.revision,entries:[{userId:'8',role:'master',sections:['schedule','masters']}]},context);
  assert.deepEqual((await f.service.permissions(master)).sections,['schedule','masters']);
  await assert.rejects(f.service.authorize(master,'/api/settings'),{code:'APP_ADMIN_REQUIRED'});
@@ -336,6 +332,7 @@ test('список прав включает мастеров по умолча�
 
 test('ограничение собственных прав сохраняется, прежний административный ответ не выдаётся',async t=>{
  const f=await setup(t),user={...context,id:'8',isAdmin:false};
+ await f.store.transaction(async(s,p)=>{s.access=[{userId:'8',role:'admin',sections:[]}];await p(s);});
  const server=createServer(createApp({mode:'bitrix',portal:context.portal,dataDir:f.directory,appUrl:'https://test.invalid'},{call:f.call,store:f.store,authenticate:async()=>user}));
  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));t.after(()=>new Promise(resolve=>{server.close(resolve);server.closeAllConnections();}));
  const base=`http://127.0.0.1:${server.address().port}`,response=await fetch(base+'/api/access',{method:'POST',headers:{'Content-Type':'application/json',Origin:'https://test.invalid','X-Requested-With':'yuktari-planner'},body:JSON.stringify({revision:(await f.store.read()).revision,entries:[{userId:'8',role:'master',sections:['schedule']}]})});
@@ -414,7 +411,7 @@ test('канонические UF-поля, все услуги и ID инфоб
   assert.deepEqual(meta.routes.map(r=>r.id),['81','82']);
   assert.equal(deal.apartment,'14');assert.equal(deal.route,'81');assert.equal(deal.phone,'+375000000000');
   assert.equal(deal.products.length,2);assert.equal(deal.products[0].quantity,2);
-  assert.equal(deal.years,'3');assert.equal(deal.comment,'Отдельный комментарий');
+  assert.equal(deal.installationDate,'2023-05-10');assert.equal(deal.comment,'Отдельный комментарий');
 });
 test('7: разрешены 30/60 минут, координаты адресного поля не теряются',async t=>{
   const f=await setup(t);f.contacts.get('201')[f.contactKeys.address]='Тестовый адрес|53.9;27.5';
@@ -610,7 +607,7 @@ test('сетевой отказ сообщает этап и безопасну�
 test('сохранение обновляет только согласованные поля контакта и сделки и проверяет чтением',async t=>{
   const f=await setup(t),request=await input(f),result=await f.service.save(request,context);
   assert.equal(result.booking.syncState,'synced');assert.equal(result.booking.masterId,'');assert.deepEqual(result.booking.candidateIds,['m1']);
-  assert.equal(result.deal.address,'Новый адрес');assert.equal(result.deal.years,'4');
+  assert.equal(result.deal.address,'Новый адрес');assert.equal(result.deal.installationDate,'2022-05-10');
   assert.equal(result.deal.windowStart,'09:00');assert.equal(result.deal.comment,request.draft.comment);
   assert.deepEqual(Object.keys(f.writes[0].body).sort(),Object.values(f.contactKeys).sort());
   assert.deepEqual(Object.keys(f.writes[1].body).sort(),Object.values(f.dealKeys).sort());
@@ -709,4 +706,18 @@ test('фоновое сохранение быстро подтверждает 
   for(let i=0;i<60;i++){result=await poll();if(result.status!==202)break;await new Promise(resolve=>setTimeout(resolve,10));}
   assert.equal(result.status,200);assert.equal((await result.json()).data.booking.syncState,'synced');
   await poll();assert.equal(f.writes.length,2);
+});
+
+test('Пустой адрес заполняется из контакта, точка и дата установки сохраняются в контакт',async t=>{
+  const f=await setup(t),contact=f.contacts.get('201');
+  Object.assign(contact,{[f.contactKeys.address]:'',UF_CRM_1532084091817:'Минск',UF_CRM_1532084121161:'ул. Тестовая',UF_CRM_1532084137274:'13/3'});
+  const deal=await f.crm.getDeal('101',context);
+  assert.equal(deal.address,'Минск, ул. Тестовая, 13/3');assert.equal(deal.apartment,'14');
+  const req=await input(f);Object.assign(req.draft,{address:deal.address,lat:'53.9',lon:'27.56'});
+  await f.service.save(req,context);
+  assert.equal(contact[f.contactKeys.address],deal.address+'|53.9;27.56');
+  assert.equal(contact[f.contactKeys.installationDate],'2022-05-10');
+  assert.equal(contact.UF_CRM_1532084137274,'13/3');
+  contact.UF_CRM_1532084137274='99';
+  assert.equal((await f.crm.getDeal('101',context)).address,deal.address);
 });

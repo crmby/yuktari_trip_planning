@@ -1,4 +1,4 @@
-import { CONTACT_FIELDS, DEAL_FIELDS } from '../../src/bitrix/fields.js';
+import { CONTACT_FIELDS, DEAL_FIELDS, ADDRESS_FALLBACK_FIELDS } from '../../src/bitrix/fields.js';
 import { createCrm } from '../../src/bitrix/crm.js';
 import { FUNNELS, createDemoState } from '../../public/js/planner.js';
 
@@ -7,9 +7,9 @@ const canonical = code => 'ufCrm' + code.replace('UF_CRM_', '').replaceAll('_', 
 export function fixture() {
   const contactKeys = Object.fromEntries(Object.entries(CONTACT_FIELDS).map(([p,c])=>[p,canonical(c)]));
   const dealKeys = Object.fromEntries(Object.entries(DEAL_FIELDS).map(([p,c])=>[p,canonical(c)]));
-  const schema = keys => ({fields:Object.fromEntries(Object.entries(keys).map(([p,key])=>[key,{type:p==='duration'||p==='years'?'double':p==='date'?'date':'string'}]))});
-  const deals = new Map(['101','102'].map((id,i)=>[id,{id, title:`Тестовая сделка ${id}`, categoryId:'0',contactId:String(201+i),currency:'BYN',stageSemanticId:'P',...Object.fromEntries(Object.entries(dealKeys).map(([p,key])=>[key,({date:'',windowStart:'',windowEnd:'',duration:30,comment:'Отдельный комментарий',years:3})[p]]))}]));
-  const contacts = new Map(['201','202'].map(id=>[id,{id,name:'Тестовый клиент',phone:'+375000000000',...Object.fromEntries(Object.entries(contactKeys).map(([p,key])=>[key,({address:'Тестовый адрес',apartment:'14',route:81})[p]]))}]));
+  const schema = keys => ({fields:Object.fromEntries(Object.entries(keys).map(([p,key])=>[key,{type:p==='duration'?'double':p==='date'||p==='installationDate'?'date':'string'}]))});
+  const deals = new Map(['101','102'].map((id,i)=>[id,{id, title:`Тестовая сделка ${id}`, categoryId:'0',contactId:String(201+i),currency:'BYN',stageSemanticId:'P',...Object.fromEntries(Object.entries(dealKeys).map(([p,key])=>[key,({date:'',windowStart:'',windowEnd:'',duration:30,comment:'Отдельный комментарий',installationDate:'2023-05-10'})[p]]))}]));
+  const contacts = new Map(['201','202'].map(id=>[id,{id,name:'Тестовый клиент',phone:'+375000000000',...Object.fromEntries(Object.entries(contactKeys).map(([p,key])=>[key,({address:'Тестовый адрес',apartment:'14',route:81,installationDate:'2023-05-10'})[p]]))}]));
   const writes = [];
   let failDealWrite = false, loseDealReply = false;
   async function call(path, options={}) {
@@ -17,7 +17,7 @@ export function fixture() {
     if (path==='/me') return {success:true,data:{portal:context.portal,type:'oauth_app',currentUser:{bitrixUserId:7}}};
     if (path==='/users/me') return {success:true,data:{id:7,name:'Менеджер',active:true,isAdmin:true}};
     if (path==='/deals/fields') return {data:schema(dealKeys)};
-    if (path==='/contacts/fields') return {data:schema(contactKeys)};
+    if (path==='/contacts/fields') return {data:schema({...contactKeys,...ADDRESS_FALLBACK_FIELDS})};
     if (path==='/userfields/contacts') return {data:[{fieldName:CONTACT_FIELDS.route,settings:{IBLOCK_ID:55},multiple:'N'}]};
     if (path.startsWith('/categories/2?')) return {data:FUNNELS.map((name,i)=>({id:[6,0,8,10][i],name}))};
     if (entity==='lists' && related==='type') return {data:{iblockTypeId:'lists'}};

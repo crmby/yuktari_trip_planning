@@ -6,6 +6,10 @@ const assets = new Map([
   ['/', ['index.html', 'text/html; charset=utf-8']],
   ['/css/b24-tokens.css', ['css/b24-tokens.css', 'text/css; charset=utf-8']],
   ['/css/app.css', ['css/app.css', 'text/css; charset=utf-8']],
+  ['/js/districts.js', ['js/districts.js', 'text/javascript; charset=utf-8']],
+  ['/js/maps.js', ['js/maps.js', 'text/javascript; charset=utf-8']],
+  ['/vendor/leaflet/leaflet.js', ['vendor/leaflet/leaflet.js', 'text/javascript; charset=utf-8']],
+  ['/vendor/leaflet/leaflet.css', ['vendor/leaflet/leaflet.css', 'text/css; charset=utf-8']],
   ['/js/app.js', ['js/app.js', 'text/javascript; charset=utf-8']],
   ['/js/schedule.js', ['js/schedule.js', 'text/javascript; charset=utf-8']],
   ['/js/planner.js', ['js/planner.js', 'text/javascript; charset=utf-8']],
@@ -20,8 +24,8 @@ export function createApp(config = {}, dependencies = {}) {
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('X-App-Version', version);
     res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Referrer-Policy', 'no-referrer');
-    res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'self' https://vibecode.bitrix24.tech" + (portal ? ` https://${portal}` : ''));
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://tile.openstreetmap.org; connect-src 'self' https://photon.komoot.io; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'self' https://vibecode.bitrix24.tech" + (portal ? ` https://${portal}` : ''));
     let path, url;
     try { url = new URL(req.url, 'http://localhost'); path = url.pathname; } catch { res.writeHead(400); return res.end(); }
     if (path.startsWith('/api/') && bitrixApi) return bitrixApi(req, res, url);

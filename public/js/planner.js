@@ -62,7 +62,7 @@ function fits(start, duration, bookings) {
 export function validateDraft(draft, state) {
   if (!state.deals.some(d => d.id === draft.dealId)) return 'Выберите сделку.';
   if (!validDate(draft.date)) return 'Укажите корректную дату.';
-  if (draft.route && !(state.routeOptions ? state.routeOptions.map(r => r.id) : ROUTES).includes(draft.route)) return 'Выберите маршрут из справочника.';
+  if (!draft.route || !(state.routeOptions ? state.routeOptions.map(r => r.id) : ROUTES).includes(draft.route)) return 'Выберите маршрут из справочника.';
   if (!draft.address?.trim()) return 'Укажите адрес обслуживания.';
   if (![30,60].includes(draft.duration)) return 'Выберите длительность: 30 или 60 минут.';
   const from = minutes(draft.windowStart), to = minutes(draft.windowEnd);
@@ -70,7 +70,7 @@ export function validateDraft(draft, state) {
   if (to - from < draft.duration) return 'В тестовой модели работа должна целиком помещаться в окно приезда.';
   if (!Number.isFinite(minutes(draft.position))) return 'Укажите ориентировочное время в маршрутном листе.';
   if (minutes(draft.position) < 540 || minutes(draft.position) > 1050 || minutes(draft.position) % 30 !== 0) return 'Позиция на шкале: с 09:00 до 17:30, шаг 30 минут.';
-  if (draft.years !== '' && (!Number.isFinite(Number(draft.years)) || Number(draft.years) < 0 || Number(draft.years) > 100)) return 'Возраст системы: от 0 до 100 лет.';
+  if (draft.installationDate && !validDate(draft.installationDate)) return 'Укажите корректную дату установки.';
   if (draft.lat !== '' && (!Number.isFinite(Number(draft.lat)) || Math.abs(Number(draft.lat)) > 90)) return 'Широта должна быть от −90 до 90.';
   if (draft.lon !== '' && (!Number.isFinite(Number(draft.lon)) || Math.abs(Number(draft.lon)) > 180)) return 'Долгота должна быть от −180 до 180.';
   if ((draft.lat === '') !== (draft.lon === '')) return 'Укажите обе координаты или оставьте обе пустыми.';
@@ -133,7 +133,7 @@ export function createDemoState() {
     { id: 'g4', name: 'Гродненская область', routes: ['Гродно'], types: ['individual', 'company'], active: true },
   ];
   masters.forEach((m, i) => m.groupIds = [i < 2 ? 'g1' : `g${i}`]);
-  const deal = (id, client, funnel, type, city, address, products) => ({ id, client, funnel, type, city, address, phone: 'Тестовый контакт', products, apartment: '', years: '3', comment: '' });
+  const deal = (id, client, funnel, type, city, address, products) => ({ id, client, funnel, type, city, address, phone: 'Тестовый контакт', products, apartment: '', installationDate: '2023-05-10', comment: '' });
   const deals = [
     deal('90001', 'Демо · Семья А', 1, 'individual', 'Светлогорск', 'ул. Лесная, 12', [{ name: 'Замена комплекта фильтров', price: 90 }]),
     deal('90002', 'Демо · Компания Б', 0, 'company', 'Жлобин', 'ул. Садовая, 8', [{ name: 'Сервисное обслуживание', price: 120 }, { name: 'Диагностика системы', price: 35 }]),
@@ -146,7 +146,7 @@ export function createDemoState() {
   ];
   const booking = (id, dealId, position, windowStart, windowEnd, duration, masterId, actualStart, extra = {}) => ({
     id, dealId, date: DEMO_DATE, route: 'Светлогорск', position, windowStart, windowEnd, duration, masterId, actualStart,
-    address: deals.find(d => d.id === dealId).address, apartment: '', years: '3', lat: '', lon: '', comment: '', special: false, status: 'planned', ...extra,
+    address: deals.find(d => d.id === dealId).address, apartment: '', installationDate: '2023-05-10', lat: '', lon: '', comment: '', special: false, status: 'planned', ...extra,
   });
   deals.forEach(d => Object.assign(d, { region: d.city === 'Гродно' ? 'Гродненская область' : ['Минск', 'Борисов'].includes(d.city) ? 'Минская область' : 'Гомельская область', district: `${d.city === 'Речица' ? 'Речицкий' : d.city === 'Жлобин' ? 'Жлобинский' : d.city === 'Светлогорск' ? 'Светлогорский' : d.city === 'Борисов' ? 'Борисовский' : d.city === 'Гродно' ? 'Гродненский' : 'Минский'} район` }));
   const state = { schema: 2, revision: 0, masters, groups, deals, bookings: [
@@ -180,4 +180,11 @@ export function migrateDemoState(saved) {
   });
   next.masters=next.masters.map(m=>migrateMaster(m,next.groups,['0','1','2','3']));next.groups=[];
   return next;
+}
+
+export function addressPoint(value){
+  const m=String(value || '').match(/\|\s*(-?\d+(?:\.\d+)?)\s*;\s*(-?\d+(?:\.\d+)?)\s*(?:\|\d+)?$/);
+  if(!m)return null;
+  const lat=Number(m[1]),lon=Number(m[2]);
+  return Math.abs(lat)<=90 && Math.abs(lon)<=180 && (lat || lon)?{lat,lon}:null;
 }

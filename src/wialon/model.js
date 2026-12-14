@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { eligible, assignmentError, masterIds, minutes } from '../../public/js/planner.js';
+import { addressPoint, eligible, assignmentError, masterIds, minutes } from '../../public/js/planner.js';
 import { WialonError } from './client.js';
 
 export const COMPATIBILITY_FIELD='logistics_order_compatibility';
@@ -7,10 +7,8 @@ const id=value=>/^[1-9]\d{0,14}$/.test(String(value || ''));
 export const digest=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
 export const bookingLabel=(portal,bookingId)=>'yuktari_'+digest([portal,bookingId]).slice(0,32);
 export function coordinates(addressValue) {
-  const match=String(addressValue || '').match(/\|\s*(-?\d+(?:\.\d+)?)\s*;\s*(-?\d+(?:\.\d+)?)\s*$/);
-  if (!match) return null;
-  const y=Number(match[1]),x=Number(match[2]);
-  return Math.abs(y)<=90 && Math.abs(x)<=180 && (y!==0 || x!==0) ? {y,x} : null;
+  const point=addressPoint(addressValue);
+  return point ? {y:point.lat,x:point.lon} : null;
 }
 // App dates are fixed in Minsk (UTC+3); never use the host machine timezone.
 export const unixTime=(date,clock)=>Date.parse(`${date}T${clock}:00+03:00`)/1000;
@@ -38,9 +36,9 @@ export function orderPayload(booking,deal,label,resourceId) {
   const point=coordinates(deal.addressValue);
   if (!point) throw new WialonError('WIALON_COORDINATES_REQUIRED','Для отправки в Wialon заполните адрес с координатами в карточке контакта и сохраните выезд повторно.');
   if (deal.productsUnavailable) throw new WialonError('WIALON_PRODUCTS_UNAVAILABLE','Услуги сделки временно недоступны. Загрузите сделку и сохраните выезд повторно.');
-  const years=String(booking.years ?? '').trim();
+  const installationDate=String(booking.installationDate ?? '').trim();
   // Use visible separators: a single-line Logistics view can hide line breaks.
-  const description=[booking.comment,years!==''?'Сколько лет системе: '+years:'',(deal.products || []).map(p=>`${p.name} × ${p.quantity ?? 1}`).join('; ')]
+  const description=[booking.comment,installationDate!==''?'Дата установки: '+installationDate:'',(deal.products || []).map(p=>`${p.name} × ${p.quantity ?? 1}`).join('; ')]
     .map(value=>String(value ?? '').replace(/\s+/gu,' ').trim()).filter(Boolean).join(' | ');
   return {itemId:Number(resourceId),id:0,uid:0,n:'Выезд · сделка №'+booking.dealId,
     p:{n:deal.client || '',p:deal.phone || '',a:booking.address+(booking.apartment?', кв. / офис '+booking.apartment:''),d:description,ut:booking.duration*60,cid:label,ntf:0,r:null},

@@ -4,10 +4,10 @@ import {accessFor,accessRows,SECTIONS} from '../src/bitrix/access.js';
 
 const state=()=>({masters:[{id:'m1',bitrixUserId:'8',name:'Анна'},{id:'m2',bitrixUserId:'9',name:'Борис'},{id:'duplicate',bitrixUserId:'8',name:'Анна'},{id:'deleted',bitrixUserId:'10',name:'Удалён',deletedAt:'2026-12-03'},{id:'manual',source:'manual',name:'Ручной мастер'}],access:[]});
 
-test('мастера Битрикс24 без индивидуальных прав являются админами по умолчанию',()=>{
+test('мастера Битрикс24 без индивидуальных прав являются мастерами по умолчанию',()=>{
  const s=state();
- assert.deepEqual(accessRows(s).map(row=>[row.userId,row.role]),[['8','admin'],['9','admin']]);
- assert.deepEqual(accessFor({id:'8',isAdmin:false},s),{role:'admin',sections:SECTIONS,portalAdmin:false});
+ assert.deepEqual(accessRows(s).map(row=>[row.userId,row.role]),[['8','master'],['9','master']]);
+ assert.deepEqual(accessFor({id:'8',isAdmin:false},s),{role:'master',sections:['sheet','booking','schedule','masters'],portalAdmin:false});
  for(const id of ['10','11','manual'])assert.equal(accessFor({id,isAdmin:false},s).role,'none');
  assert.deepEqual(s.access,[]);
 });

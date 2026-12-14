@@ -1,19 +1,27 @@
 import { randomUUID } from 'node:crypto';
 import { AppError, requireId } from './errors.js';
-import { findSlot, validateDraft, minutes, time, validDate, masterIds, migrateMaster,assignmentError } from '../../public/js/planner.js';
+import { addressPoint, findSlot, validateDraft, minutes, time, validDate, masterIds, migrateMaster,assignmentError } from '../../public/js/planner.js';
 import { accessFor,accessRows,requireSection,requireAdmin,MASTER_SECTIONS } from './access.js';
 import { DEAL_PAGE_SIZE } from './crm.js';
 
-const properties = ['address', 'apartment', 'route', 'date', 'windowStart', 'windowEnd', 'duration', 'comment', 'years'];
+const properties = ['address', 'apartment', 'route', 'date', 'windowStart', 'windowEnd', 'duration', 'comment', 'installationDate'];
 function cleanDraft(input) {
   const draft = { dealId: requireId(input?.dealId, 'сделки'), city: '', region: '', district: '', lat: '', lon: '', special: false, status: 'planned' };
   for (const property of properties) draft[property] = property === 'duration' ? Number(input[property]) : String(input[property] ?? '').trim();
+  if(draft.address.includes('|'))throw new AppError(400,'INVALID_ADDRESS','Выберите адрес без служебного разделителя.');
   if (draft.address.length > 2000 || draft.apartment.length > 100 || draft.comment.length > 10000) throw new AppError(400, 'VALUE_TOO_LONG', 'Слишком длинный адрес, квартира или комментарий.');
+  for(const key of ['lat','lon'])draft[key]=String(input[key] ?? '').trim();
+  if((draft.lat || draft.lon) && !addressPoint('|'+draft.lat+';'+draft.lon))throw new AppError(400,'INVALID_COORDINATES','Проверьте точку на карте.');
   draft.position = Number.isFinite(minutes(draft.windowStart)) ? time(Math.max(540, Math.min(1050, Math.floor(minutes(draft.windowStart) / 30) * 30))) : '09:00';
   return draft;
 }
 function matches(deal, draft) {
-  return properties.every(key => key === 'duration' ? Number(deal[key]) === Number(draft[key]) : key === 'years' && draft[key] !== '' && Number.isFinite(Number(draft[key])) ? Number(deal[key]) === Number(draft[key]) : String(deal[key] ?? '') === String(draft[key] ?? ''));
+  if(draft.address && !deal.addressValue && draft.date)return false;
+  if(draft.date && draft.lat && draft.lon){
+    const point=addressPoint(deal.addressValue);
+    if(!point || Math.abs(point.lat-Number(draft.lat))>1e-6 || Math.abs(point.lon-Number(draft.lon))>1e-6)return false;
+  }
+  return properties.every(key => key === 'duration' ? Number(deal[key]) === Number(draft[key]) : String(deal[key] ?? '') === String(draft[key] ?? ''));
 }
 function recordFromDeal(deal, old) {
   if (!old) return null;
@@ -21,7 +29,7 @@ function recordFromDeal(deal, old) {
   const values = old.syncState === 'pending' ? {...deal,...old} : deal;
   return {
     id: old.id, source:'application', dealId: deal.id, date: old.date,funnel:String(deal.funnel),
-    address: values.address, apartment: values.apartment, route: values.route, years: values.years,
+    address: values.address, apartment: values.apartment, route: values.route, installationDate: values.installationDate,
     windowStart: values.windowStart, windowEnd: values.windowEnd, duration: values.duration, comment: values.comment,
     position: old?.position || (Number.isFinite(from) ? time(Math.max(540, Math.min(1050, Math.floor(from / 30) * 30))) : ''),
     actualStart: old?.actualStart || deal.windowStart || '', masterId: old?.masterId || '',
@@ -168,7 +176,11 @@ export function createPlanningService({ crm, store, managerIds = [], appUrl, wia
       state.operations.push(operation); state.operations = state.operations.filter(op => op.status !== 'done').concat(state.operations.filter(op => op.status === 'done').slice(-100));
       await persist(state); // Reserve durably before any CRM write; unresolved writes keep the reservation.
       try {
-        const fields = crm.writeFields({...writeDraft,address:writeDraft.address===current.address ? current.addressValue || current.address : writeDraft.address}, meta);
+        const point=draft.lat!=='' && draft.lon!=='' ? '|'+draft.lat+';'+draft.lon : '';
+        const original=addressPoint(current.addressValue);
+        const unchanged=writeDraft.address===current.address && (!point || (original?.lat===Number(draft.lat) && original?.lon===Number(draft.lon)));
+        const addressValue=unchanged && current.addressValue ? current.addressValue : writeDraft.address+point;
+        const fields = crm.writeFields({...writeDraft,address:addressValue}, meta);
         if (cancelling) { fields.contact = {}; fields.deal = Object.fromEntries(['date', 'windowStart', 'windowEnd'].map(key => [meta.deal[key].key, fields.deal[meta.deal[key].key]])); }
         // Only supplied UF fields are patched: no stages, products or Wialon calls.
         await crm.write(draft.dealId, current.contactId, fields, context);
@@ -288,23 +300,23 @@ export function createPlanningService({ crm, store, managerIds = [], appUrl, wia
   async function assignMaster(id,input,context){
     requireSection(await permissions(context),'sheet','booking');
     await wialon?.pull();
-    return store.transaction(async(state,persist)=>{
+    const result=await store.transaction(async(state,persist)=>{
       requireSection(accessFor(context,state),'sheet','booking');
       if(input.revision!==state.revision)throw new AppError(409,'STATE_CHANGED','Выезды изменились. Обновите маршрутный лист.');
       const booking=state.bookings.find(b=>b.id===id);
       if(!booking || booking.status==='cancelled')throw new AppError(404,'BOOKING_NOT_FOUND','Активный выезд не найден.');
-      const current=await crm.getDeal(booking.dealId,context,{includeProducts:false}),meta=await crm.metadata(context);
+      const current=await crm.getDeal(booking.dealId,context,{includeProducts:wialon?.enabled===true}),meta=await crm.metadata(context);
       if(booking.syncState==='pending')throw new AppError(409,'CRM_RECONCILIATION_REQUIRED','Дождитесь подтверждения сохранения выезда.');
       const masterId=String(input.masterId || '');
       booking.funnel=String(current.funnel);
       await wialon?.refreshState(state,persist);
       if(masterId){const issue=assignmentError(masterId,booking,planningState(state));if(issue)throw new AppError(409,'MASTER_UNAVAILABLE',issue);}
       booking.masterIds=masterId?[masterId]:[];booking.masterId=masterId;booking.manualAssignment=Boolean(masterId);booking.assignmentSource='application';
-      wialon?.invalidate(state);
+      wialon?.capture(state,booking,current);wialon?.invalidate(state);
       Object.assign(booking,recalculateCandidates(booking,current,{...planningState(state),routeOptions:meta.routes}));
       state.audit.push({at:new Date().toISOString(),userId:context.id,userName:context.name || '',action:'booking.assigned',dealId:booking.dealId,masterId});await persist(state);
       return {booking,revision:state.revision};
-    });
+    });wialon?.kick();return result;
   }
   async function cancelBooking(id,input,context){
     requireSection(await permissions(context),'sheet');

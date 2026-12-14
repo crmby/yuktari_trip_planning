@@ -46,13 +46,14 @@ export function setupSchedule({state,canManage,saveCalendar,routeOptions,notify,
   await saveCalendar(m.id,{kind:'pattern',rule:data},next=>{const employee=next.masters.find(row=>row.id===m.id);employee.scheduleRules=[...(employee.scheduleRules || []).filter(r=>r.startDate<data.startDate),data].sort((a,b)=>a.startDate.localeCompare(b.startDate));},'График сохранен. Режим '+data.mode+' установлен с '+dateLabel(data.startDate));
  });
  function open(id){if(!selected.size || !master() || !canManage())return;document.querySelectorAll('#'+id+' .selected-days-label').forEach(el=>el.textContent=[...selected].sort().map(dateLabel).join(', '));$('#'+id).showModal();}
- $('#edit-day-hours').addEventListener('click',()=>{const shift=shiftFor(master(),[...selected].sort()[0]);$('#day-hours-form').elements.start.value=shift?.start || '09:00';$('#day-hours-form').elements.end.value=shift?.end || '18:00';open('day-hours-dialog');});
+ $('#edit-day-hours').addEventListener('click',()=>{const shift=shiftFor(master(),[...selected].sort()[0]);$('#day-hours-form').elements.start.value=shift?.start || '09:00';$('#day-hours-form').elements.end.value=shift?.end || '18:00';$('#day-hours-form').elements.dayMode.value=shift?'working':'off';syncDayMode();open('day-hours-dialog');});
  async function saveHours(shift){
   const id=master()?.id,dates=[...selected];if(!id || !dates.length || !canManage())return;
   if(await saveCalendar(id,{kind:'hours',dates,shift},next=>{const m=next.masters.find(m=>m.id===id);m.exceptions ||= {};for(const date of dates)m.exceptions[date]=shift;},'График сохранен для выбранных дней.'))$('#day-hours-dialog').close();
  }
- $('#day-hours-form').addEventListener('submit',async event=>{event.preventDefault();const data=Object.fromEntries(new FormData(event.currentTarget));if(!(minutes(data.end)>minutes(data.start))){notify('Окончание работы должно быть позже начала.',true);return;}await saveHours(data);});
- $('#set-days-off').addEventListener('click',()=>saveHours(null));
+ function syncDayMode(){const form=$('#day-hours-form'),off=form.elements.dayMode.value==='off';for(const name of ['start','end']){form.elements[name].disabled=off;form.elements[name].required=!off;}}
+ $('#day-hours-form').addEventListener('change',syncDayMode);
+ $('#day-hours-form').addEventListener('submit',async event=>{event.preventDefault();if(event.currentTarget.elements.dayMode.value==='off'){await saveHours(null);return;}const values=Object.fromEntries(new FormData(event.currentTarget)),data={start:values.start,end:values.end};if(!(minutes(data.end)>minutes(data.start))){notify('Окончание работы должно быть позже начала.',true);return;}await saveHours(data);});
  $('#edit-day-routes').addEventListener('click',()=>{
   const m=master();if(!m)return;
   $('#day-routes-options').innerHTML=routeOptions().map(r=>{const count=[...selected].filter(date=>m.routeOverrides?.[date]?.includes(r.id)).length;return '<label class="check"><input type="checkbox" name="routes" value="'+escape(r.id)+'" '+(count===selected.size?'checked':'')+' data-mixed="'+(count>0 && count<selected.size)+'">'+escape(r.label)+'</label>';}).join('');

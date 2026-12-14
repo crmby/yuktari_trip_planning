@@ -17,7 +17,7 @@ import { fixture, context } from './fixtures/crm.mjs';
 
 const config={...readWialonConfig({}),enabled:true,token:'fake-token',resourceId:'12345'};
 const master=(id,unit)=>({id,name:'Тестовый мастер '+id,bitrixUserId:String(unit),active:true,wialon:String(unit),reserve:true,directions:['81'],funnels:['0','6','8','10'],week:{3:{start:'09:00',end:'18:00'}},exceptions:{},routeOverrides:{}});
-const booking=(id='b1')=>({id,dealId:'101',funnel:'0',date:'2026-11-25',actualStart:'09:00',position:'09:00',windowStart:'09:00',windowEnd:'12:00',duration:30,address:'Тестовый адрес',apartment:'5',comment:'Позвонить',years:'',route:'81',masterIds:[],masterId:'',status:'planned',syncState:'synced'});
+const booking=(id='b1')=>({id,dealId:'101',funnel:'0',date:'2026-11-25',actualStart:'09:00',position:'09:00',windowStart:'09:00',windowEnd:'12:00',duration:30,address:'Тестовый адрес',apartment:'5',comment:'Позвонить',installationDate:'',route:'81',masterIds:[],masterId:'',status:'planned',syncState:'synced'});
 const deal={id:'101',funnel:'0',client:'Тестовый клиент',phone:'Тестовый телефон',addressValue:'Тестовый адрес|53.9;27.5',products:[{name:'Тестовая услуга',quantity:2}]};
 async function setup(t){
   const dir=await mkdtemp(join(tmpdir(),'yuktari-wialon-'));t.after(()=>rm(dir,{recursive:true,force:true}));
@@ -52,27 +52,27 @@ test('Wialon: требования дополняются без удалени�
   assert.deepEqual(JSON.parse(mergeCompatibility(JSON.stringify(next),'ours',false)).unitRequirements.values,['existing','new']);
   for(const value of ['not json','[]','{"unitRequirements":{"values":"x"}}','{"unitRequirements":[]}'])assert.throws(()=>mergeCompatibility(value,'ours',true),{code:'WIALON_PROFILE_INVALID'});
 });
-test('Wialon: возраст системы с явными разделителями комментария, ноль сохраняется, пустое поле пропускается',()=>{
-  for(const years of ['4',0,'0',1.5]){
-    const payload=orderPayload({...booking(),years},deal,'test','12345');
-    assert.equal(payload.p.d,`Позвонить | Сколько лет системе: ${years} | Тестовая услуга × 2`);
+test('Wialon: дата установки с явными разделителями комментария, пустое поле пропускается',()=>{
+  for(const installationDate of ['2022-05-10','2024-02-29']){
+    const payload=orderPayload({...booking(),installationDate},deal,'test','12345');
+    assert.equal(payload.p.d,`Позвонить | Дата установки: ${installationDate} | Тестовая услуга × 2`);
   }
-  for(const years of ['',null,undefined,'   ']){
-    const payload=orderPayload({...booking(),years},deal,'test','12345');
+  for(const installationDate of ['',null,undefined,'   ']){
+    const payload=orderPayload({...booking(),installationDate},deal,'test','12345');
     assert.equal(payload.p.d,'Позвонить | Тестовая услуга × 2');
   }
 });
-test('Wialon: ручное сохранение возраста обновляет комментарий той же заявки без нового импорта',async t=>{
+test('Wialon: ручное сохранение даты установки обновляет комментарий той же заявки без нового импорта',async t=>{
   const f=await setup(t);await f.integration.flush();
-  await f.store.transaction(async(s,p)=>{s.bookings[0].years='4';f.integration.capture(s,s.bookings[0],deal);await p(s);});
-  await f.integration.flush();assert.equal(f.remote.length,1);assert.equal(f.remote[0].p.d,'Позвонить | Сколько лет системе: 4 | Тестовая услуга × 2');
+  await f.store.transaction(async(s,p)=>{s.bookings[0].installationDate='2022-05-10';f.integration.capture(s,s.bookings[0],deal);await p(s);});
+  await f.integration.flush();assert.equal(f.remote.length,1);assert.equal(f.remote[0].p.d,'Позвонить | Дата установки: 2022-05-10 | Тестовая услуга × 2');
   assert.equal((await f.store.read()).bookings[0].wialon.status,'sent');assert.equal(f.calls.filter(call=>call==='import').length,1);
 });
 test('Wialon: однострочный комментарий не склеивает части, пропускает пустые и сохраняет все услуги',()=>{
-  const payload=orderPayload({...booking(),comment:'  Позвонить\r\nперед\t приездом  ',years:' 12 '},
+  const payload=orderPayload({...booking(),comment:'  Позвонить\r\nперед\t приездом  ',installationDate:' 2014-05-10 '},
     {...deal,products:[{name:'Первая\nуслуга',quantity:2},{name:'Вторая услуга',quantity:1}]},'yuktari_test','12345');
-  assert.equal(payload.p.d,'Позвонить перед приездом | Сколько лет системе: 12 | Первая услуга × 2; Вторая услуга × 1');
-  assert.equal(orderPayload({...booking(),comment:' \n ',years:''},{...deal,products:[]},'yuktari_test','12345').p.d,'');
+  assert.equal(payload.p.d,'Позвонить перед приездом | Дата установки: 2014-05-10 | Первая услуга × 2; Вторая услуга × 1');
+  assert.equal(orderPayload({...booking(),comment:' \n ',installationDate:''},{...deal,products:[]},'yuktari_test','12345').p.d,'');
 });
 test('Wialon: сверка допускает округление координат и формат переноса строк, но сохраняет реальные конфликты',()=>{
   const payload=orderPayload(booking(),deal,'yuktari_test','12345'),order=structuredClone(payload);
@@ -230,7 +230,7 @@ async function lifecycle(t){
   await f.store.transaction(async(s,p)=>{s.bookings=[];s.wialonJobs=[];await p(s);});
   crm.contacts.get('201')[crm.contactKeys.address]='Тестовый адрес|53.9;27.5';
   const service=createPlanningService({crm:crm.crm,store:f.store,wialon:{...f.integration,kick(){}}});
-  const request=async()=>{const d=await crm.crm.getDeal('101',context);return {operationId:randomUUID(),expectedRevision:d.revision,draft:{...d,dealId:d.id,date:'2026-11-25',windowStart:'09:00',windowEnd:'11:00',duration:30,route:'81',address:d.address,years:'12',comment:'Новая заявка'}};};
+  const request=async()=>{const d=await crm.crm.getDeal('101',context);return {operationId:randomUUID(),expectedRevision:d.revision,draft:{...d,dealId:d.id,date:'2026-11-25',windowStart:'09:00',windowEnd:'11:00',duration:30,route:'81',address:d.address,installationDate:'2014-05-10',comment:'Новая заявка'}};};
   return {...f,crm,service,request};
 }
 test('Wialon: удаление заявки и отмена выезда, затем новая запись создают новую связь без старого неопределённого импорта',async t=>{
@@ -241,7 +241,7 @@ test('Wialon: удаление заявки и отмена выезда, зат
   const cancelRequest={operationId:randomUUID()};await f.service.cancelBooking(first.booking.id,cancelRequest,context);
   const secondRequest=await f.request(),second=await f.service.save(secondRequest,context);
   assert.notEqual(first.booking.id,second.booking.id);assert.deepEqual(second.booking.masterIds,[]);await f.integration.flush();
-  assert.equal(f.remote.length,1);assert.notEqual(f.remote[0].p.cid,oldOrder.p.cid);assert.notEqual(f.remote[0].id,oldOrder.id);assert.match(f.remote[0].p.d,/Сколько лет системе: 12/);
+  assert.equal(f.remote.length,1);assert.notEqual(f.remote[0].p.cid,oldOrder.p.cid);assert.notEqual(f.remote[0].id,oldOrder.id);assert.match(f.remote[0].p.d,/Дата установки: 2014-05-10/);
   const state=await f.store.read();assert.equal(state.bookings.length,1);assert.equal(state.retiredBookings[0].id,first.booking.id);assert.equal(state.retiredBookings[0].status,'cancelled');
   assert.equal(state.wialonJobs.find(j=>j.id===first.booking.id).status,'cancelled');assert.equal(state.wialonJobs.find(j=>j.id===second.booking.id).status,'sent');
   await assert.rejects(f.service.cancelBooking(second.booking.id,cancelRequest,context),{code:'OPERATION_SUPERSEDED'});
@@ -355,4 +355,33 @@ test('Wialon: записывающие методы не повторяются 
     writes++;return Response.json({error:1,reason:'secret upstream details'});
   }});
   await assert.rejects(client.call('order/update',{}),error=>error.code==='WIALON_1' && !error.message.includes('secret'));assert.equal(writes,1);assert.equal(logins,1);
+});
+
+test('Выбранный мастер получает маршрут на время выезда, без дублирования при повторной проверке',async t=>{
+  const f=await setup(t),call=f.client.call;let routes=0;
+  f.client.call=async(method,params)=>{
+    if(method!=='order/route_update')return call(method,params);
+    routes++;assert.equal(params.callMode,'create');assert.equal(params.orders.length,1);
+    const order=params.orders[0];assert.equal(order.u,102);assert.equal(order.id,f.remote[0].id);
+    assert.equal(order.p.r.vt,unixTime('2026-11-25','09:00'));assert.equal(order.p.r.id,params.routeId);
+    f.remote[0]=structuredClone(order);
+  };
+  await f.store.transaction(async(s,p)=>{const b=s.bookings[0];Object.assign(b,{masterId:'m2',masterIds:['m2'],manualAssignment:true});f.integration.capture(s,b,deal);await p(s);});
+  await f.integration.flush();await f.integration.pull();await f.integration.flush();
+  assert.equal(routes,1);assert.equal(f.remote.length,1);
+  const state=await f.store.read();assert.equal(state.bookings[0].masterId,'m2');assert.equal(state.wialonJobs[0].status,'sent');
+});
+
+test('Потеря ответа при построении маршрута не дублирует его и допускает позднее подтверждение',async t=>{
+  const f=await setup(t),call=f.client.call;let routes=0,order;
+  f.client.call=async(method,params)=>{
+    if(method!=='order/route_update')return call(method,params);
+    routes++;order=structuredClone(params.orders[0]);throw Error('timeout');
+  };
+  await f.store.transaction(async(s,p)=>{const b=s.bookings[0];Object.assign(b,{masterId:'m2',masterIds:['m2'],manualAssignment:true});f.integration.capture(s,b,deal);await p(s);});
+  await f.integration.flush();await f.integration.pull();await f.integration.flush();
+  assert.equal(routes,1);assert.equal((await f.store.read()).wialonJobs[0].code,'WIALON_ROUTE_UNCERTAIN');
+  f.remote[0]=order;
+  await f.integration.pull();await f.integration.flush();
+  assert.equal(routes,1);assert.equal((await f.store.read()).wialonJobs[0].status,'sent');
 });

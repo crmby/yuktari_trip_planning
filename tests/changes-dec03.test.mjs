@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {shiftFor,findSlot,assignmentError,assignmentStatus,assignmentOptions,createDemoState} from '../public/js/planner.js';
-const draft=()=>({dealId:'90001',date:'2026-12-03',route:'Светлогорск',address:'Тестовый адрес',duration:30,windowStart:'09:00',windowEnd:'10:00',position:'09:00',years:'',lat:'',lon:''});
+const draft=()=>({dealId:'90001',date:'2026-12-03',route:'Светлогорск',address:'Тестовый адрес',duration:30,windowStart:'09:00',windowEnd:'10:00',position:'09:00',installationDate:'',lat:'',lon:''});
 test('2/7: без адреса, подходящих мастеров и длительности 30/60 запись запрещена',()=>{
  const s=createDemoState();s.bookings=[];const d=draft();
  assert.match(findSlot({...d,address:''},s).error,/адрес/);
@@ -18,7 +18,7 @@ test('8: 5/2 и 2/2 от первого рабочего дня продолжа
 test('10: без направления подбираются только рабочие резервные мастера, независимо от воронки',()=>{
  const s=createDemoState();s.bookings=[];s.masters.forEach(m=>{m.reserve=false;});
  s.masters[0].reserve=true;s.masters[0].funnels=[];s.masters[1].reserve=true;s.masters[1].exceptions['2026-12-03']=null;
- assert.deepEqual(findSlot({...draft(),route:''},s).masterIds,['m1']);
+ assert.match(findSlot({...draft(),route:''},s).error,/маршрут/);
 });
 test('11: маршруты конкретной даты приоритетны, остальные даты используют настройки мастера',()=>{
  const s=createDemoState();s.bookings=[];s.masters=[s.masters[0]];const m=s.masters[0];m.directions=['Минск'];m.routeOverrides={'2026-12-03':['Светлогорск']};

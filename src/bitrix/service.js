@@ -1,10 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import { AppError, requireId } from './errors.js';
-import { addressPoint, findSlot, validateDraft, minutes, time, validDate, masterIds, migrateMaster,assignmentError } from '../../public/js/planner.js';
-import { accessFor,accessRows,requireSection,requireAdmin,MASTER_SECTIONS } from './access.js';
+import { workingHours, addressPoint, findSlot, validateDraft, minutes, time, validDate, masterIds, migrateMaster,assignmentError } from '../../public/js/planner.js';
+import { accessFor,accessRows,replaceAccess,requireSection,requireAdmin,MASTER_SECTIONS } from './access.js';
 import { DEAL_PAGE_SIZE } from './crm.js';
 
-const properties = ['address', 'apartment', 'route', 'date', 'windowStart', 'windowEnd', 'duration', 'comment', 'installationDate'];
+const crmProperties = ['address', 'apartment', 'date', 'windowStart', 'windowEnd', 'comment', 'installationDate'];
+const properties = [...crmProperties, 'route', 'duration'];
 function cleanDraft(input) {
   const draft = { dealId: requireId(input?.dealId, 'сделки'), city: '', region: '', district: '', lat: '', lon: '', special: false, status: 'planned' };
   for (const property of properties) draft[property] = property === 'duration' ? Number(input[property]) : String(input[property] ?? '').trim();
@@ -21,7 +22,7 @@ function matches(deal, draft) {
     const point=addressPoint(deal.addressValue);
     if(!point || Math.abs(point.lat-Number(draft.lat))>1e-6 || Math.abs(point.lon-Number(draft.lon))>1e-6)return false;
   }
-  return properties.every(key => key === 'duration' ? Number(deal[key]) === Number(draft[key]) : String(deal[key] ?? '') === String(draft[key] ?? ''));
+  return crmProperties.every(key => String(deal[key] ?? '') === String(draft[key] ?? ''));
 }
 function recordFromDeal(deal, old) {
   if (!old) return null;
@@ -29,8 +30,8 @@ function recordFromDeal(deal, old) {
   const values = old.syncState === 'pending' ? {...deal,...old} : deal;
   return {
     id: old.id, source:'application', dealId: deal.id, date: old.date,funnel:String(deal.funnel),
-    address: values.address, apartment: values.apartment, route: values.route, installationDate: values.installationDate,
-    windowStart: values.windowStart, windowEnd: values.windowEnd, duration: values.duration, comment: values.comment,
+    address: values.address, apartment: values.apartment, route: old.route, installationDate: values.installationDate,
+    windowStart: values.windowStart, windowEnd: values.windowEnd, duration: old.duration, comment: values.comment,
     position: old?.position || (Number.isFinite(from) ? time(Math.max(540, Math.min(1050, Math.floor(from / 30) * 30))) : ''),
     actualStart: old?.actualStart || deal.windowStart || '', masterId: old?.masterId || '',
     masterIds:masterIds(old),
@@ -149,11 +150,11 @@ export function createPlanningService({ crm, store, managerIds = [], appUrl, wia
       }
       let draft = cleanDraft(input.draft); const meta = await crm.metadata(context), cancelling = input.cancel === true;
       const current = await crm.getDeal(draft.dealId, context);
-      if (!input.expectedRevision || current.revision !== input.expectedRevision) throw new AppError(409, 'CRM_CHANGED', 'Контакт или сделка изменены после открытия формы. Загрузите актуальные данные и повторите сохранение.');
+      if (!input.expectedRevision || current.revision !== input.expectedRevision) throw new AppError(409, 'CRM_CHANGED', 'Контакт или сделка изменены. Нажмите «Перечитать сделку», проверьте данные формы и повторите сохранение.');
       if (state.bookings.some(b => b.dealId === draft.dealId && b.syncState === 'pending')) throw new AppError(409, 'CRM_RECONCILIATION_REQUIRED', 'По этой сделке есть незавершённая синхронизация. Проверьте результат предыдущей операции.');
       const old = state.bookings.find(b => b.dealId === draft.dealId);
       if(cancelling && !old)throw new AppError(404,'BOOKING_NOT_FOUND','Выезд не найден.');
-      if (cancelling) draft = cleanDraft({ ...current, dealId: current.id, date: old.date });
+      if (cancelling) draft = cleanDraft({ ...current, dealId: current.id, date: old.date, route:old.route, duration:old.duration });
       // Recheck after slow CRM reads, immediately before admitting a reservation.
       draft.funnel=String(current.funnel);
       if(!cancelling)await wialon?.refreshState(state,persist);
@@ -260,7 +261,7 @@ export function createPlanningService({ crm, store, managerIds = [], appUrl, wia
   }
   async function updateCalendar(id,input,context){
     requireAdmin(await permissions(context));
-    if(!['pattern','hours','routes'].includes(input.kind))throw new AppError(400,'INVALID_CALENDAR_EDIT','Выберите изменение календаря.');
+    if(!['pattern','hours','working','routes'].includes(input.kind))throw new AppError(400,'INVALID_CALENDAR_EDIT','Выберите изменение календаря.');
     const dates=[...new Set(Array.isArray(input.dates)?input.dates:[])];
     if(input.kind!=='pattern' && (!dates.length || dates.length>3660 || dates.some(date=>!validDate(date))))throw new AppError(400,'INVALID_CALENDAR_EDIT','Выберите корректные даты.');
     const validShift=shift=>shift && Number.isFinite(minutes(shift.start)) && Number.isFinite(minutes(shift.end)) && minutes(shift.end)>minutes(shift.start);
@@ -272,7 +273,7 @@ export function createPlanningService({ crm, store, managerIds = [], appUrl, wia
     }else if(input.kind==='hours'){
       if(input.shift!==null && !validShift(input.shift))throw new AppError(400,'INVALID_SHIFT','Проверьте рабочее время.');
       shift=input.shift===null?null:{start:input.shift.start,end:input.shift.end};
-    }else{
+    }else if(input.kind==='routes'){
       const meta=await crm.metadata(context);routes=input.routes;
       if(!Array.isArray(routes) || routes.some(id=>!meta.routes.some(route=>route.id===id)))throw new AppError(400,'INVALID_DAY_ROUTES','Выберите маршруты из справочника.');
       routes=[...new Set(routes)];
@@ -285,8 +286,9 @@ export function createPlanningService({ crm, store, managerIds = [], appUrl, wia
       if(input.kind==='pattern'){
         const rules=[...(master.scheduleRules || []).filter(r=>r.startDate<rule.startDate),rule];
         if(rules.length>100)throw new AppError(400,'INVALID_SCHEDULE','Слишком много правил графика.');master.scheduleRules=rules;
-      }else if(input.kind==='hours'){
-        const overrides={...master.exceptions};for(const date of dates)overrides[date]=shift;
+      }else if(input.kind==='hours' || input.kind==='working'){
+        const overrides={...master.exceptions};
+        for(const date of dates)overrides[date]=input.kind==='working'?workingHours(master,date):shift;
         if(Object.keys(overrides).length>3660)throw new AppError(400,'INVALID_CALENDAR_EDIT','Слишком много изменённых дат.');master.exceptions=overrides;
       }else{
         const overrides={...master.routeOverrides};for(const date of dates)overrides[date]=routes;
@@ -357,7 +359,7 @@ export function createPlanningService({ crm, store, managerIds = [], appUrl, wia
     return store.transaction(async(state,persist)=>{
       requireAdmin(accessFor(context,state));
       if(state.revision!==input.revision)throw new AppError(409,'STATE_CHANGED','Права изменены. Перезагрузите список доступов.');
-      state.access=entries;state.audit.push({at:new Date().toISOString(),userId:context.id,action:'access.saved'});await persist(state);return {entries:accessRows(state),revision:state.revision};
+      replaceAccess(state,entries);state.audit.push({at:new Date().toISOString(),userId:context.id,action:'access.saved'});await persist(state);return {entries:accessRows(state),revision:state.revision};
     });
   }
   async function placement(context) {

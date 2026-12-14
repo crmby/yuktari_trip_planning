@@ -1,7 +1,7 @@
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { loadLocalEnv } from '../src/config.js';
-import { deploymentArguments, selectDeploymentKey } from './deploy-options.mjs';
+import { deploymentArguments, selectDeploymentKey, confirmPortal } from './deploy-options.mjs';
 
 const base = 'https://vibecode.bitrix24.tech/v1';
 const safeCode = value => /^[A-Z0-9_]{1,80}$/.test(value || '') ? value : 'UNKNOWN';
@@ -13,7 +13,7 @@ function address(value) {
 }
 
 // No session or CRM records are requested. Only allowlisted comparisons leave this function.
-export async function inspectApp(env, fetchImpl = fetch, {keySource = 'api'} = {}) {
+export async function inspectApp(env, fetchImpl = fetch, {keySource = 'app'} = {}) {
   const key = env.VIBE_APP_KEY, portal = String(env.B24_DOMAIN || '').toLowerCase();
   const expectedUrl = address(env.APP_URL), serverId = safeId(env.SERVER_ID);
   if (!/^vibe_app_[A-Za-z0-9_-]+$/.test(key || '')) throw failure('VIBE_APP_KEY отсутствует или имеет неверный формат. Значение не выводится.');
@@ -29,7 +29,9 @@ export async function inspectApp(env, fetchImpl = fetch, {keySource = 'api'} = {
   }
   const me = await get('/me',key);
   const appId = safeId(me?.app?.id);
-  const report = { oauthKeyAccepted:me?.type === 'oauth_app',portalMatches:typeof me?.portal === 'string' && me.portal.toLowerCase() === portal,oauthAppId:appId,
+  let portalMatches = true;
+  try { confirmPortal(me, portal); } catch { portalMatches = false; }
+  const report = { oauthKeyAccepted:me?.type === 'oauth_app',portalMatches,oauthAppId:appId,
     missingScopes:['crm','user','lists','placement'].filter(scope=>!me?.scopes?.includes(scope)),appUrlMatches:null,serverUrlMatches:null,
     verdict:'INCOMPLETE',runtimeKeyChecked:false };
   if (!report.oauthKeyAccepted || !report.portalMatches) { report.verdict='MISMATCH';return report; }

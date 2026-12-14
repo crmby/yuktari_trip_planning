@@ -409,7 +409,7 @@ test('авторизация проверяет сессию через VibeCode
 test('канонические UF-поля, все услуги и ID инфоблока загружаются без демонстрационных значений',async()=>{
   const f=fixture(),meta=await f.crm.metadata(context),deal=await f.crm.getDeal('101',context);
   assert.deepEqual(meta.routes.map(r=>r.id),['81','82']);
-  assert.equal(deal.apartment,'14');assert.equal(deal.route,'81');assert.equal(deal.phone,'+375000000000');
+  assert.equal(deal.apartment,'14');assert.equal(deal.route,undefined);assert.equal(deal.phone,'+375000000000');
   assert.equal(deal.products.length,2);assert.equal(deal.products[0].quantity,2);
   assert.equal(deal.installationDate,'2023-05-10');assert.equal(deal.comment,'Отдельный комментарий');
 });
@@ -418,7 +418,7 @@ test('7: разрешены 30/60 минут, координаты адресн�
   const request=await input(f);request.draft.address='Тестовый адрес';request.draft.duration=75;request.draft.windowEnd='11:00';
   await assert.rejects(f.service.save(request,context),{code:'INVALID_BOOKING'});request.draft.duration=60;
   const result=await f.service.save(request,context);
-  assert.equal(result.deal.duration,60);assert.equal(result.deal.address,'Тестовый адрес');
+  assert.equal(result.booking.duration,60);assert.equal(result.deal.duration,undefined);assert.equal(result.deal.address,'Тестовый адрес');
   assert.equal(f.contacts.get('201')[f.contactKeys.address],'Тестовый адрес|53.9;27.5');
 });
 test('календарь читает свежие поля из списка без отдельного get каждой сделки и переживает недоступный контакт',async()=>{
@@ -609,8 +609,8 @@ test('сохранение обновляет только согласован�
   assert.equal(result.booking.syncState,'synced');assert.equal(result.booking.masterId,'');assert.deepEqual(result.booking.candidateIds,['m1']);
   assert.equal(result.deal.address,'Новый адрес');assert.equal(result.deal.installationDate,'2022-05-10');
   assert.equal(result.deal.windowStart,'09:00');assert.equal(result.deal.comment,request.draft.comment);
-  assert.deepEqual(Object.keys(f.writes[0].body).sort(),Object.values(f.contactKeys).sort());
-  assert.deepEqual(Object.keys(f.writes[1].body).sort(),Object.values(f.dealKeys).sort());
+  assert.deepEqual(Object.keys(f.writes[0].body).sort(),Object.values(f.contactKeys).filter(key=>key!==f.contactKeys.route).sort());
+  assert.deepEqual(Object.keys(f.writes[1].body).sort(),Object.values(f.dealKeys).filter(key=>key!==f.dealKeys.duration).sort());
   assert.equal(f.writes.some(w=>/products|wialon/i.test(w.path)),false);
   assert.equal(f.writes.some(w=>'stageId' in w.body),false);
   await f.service.save(request,context);assert.equal(f.writes.length,2,'повтор операции не повторяет PATCH');
@@ -720,4 +720,49 @@ test('Пустой адрес заполняется из контакта, то
   assert.equal(contact.UF_CRM_1532084137274,'13/3');
   contact.UF_CRM_1532084137274='99';
   assert.equal((await f.crm.getDeal('101',context)).address,deal.address);
+});
+
+test('Маршрут и длительность остаются у выезда при изменении CRM до и после записи',async t=>{
+  const f=await setup(t),request=await input(f),contact=f.contacts.get('201'),deal=f.deals.get('101');
+  contact[f.contactKeys.route]=82;deal[f.dealKeys.duration]=15;
+  const result=await f.service.save(request,context);
+  assert.equal(contact[f.contactKeys.route],82);assert.equal(deal[f.dealKeys.duration],15);
+  contact[f.contactKeys.route]=99;deal[f.dealKeys.duration]=120;
+  const reread=await f.service.deal('101',context);
+  assert.equal(reread.deal.revision,result.deal.revision);
+  const page=await f.service.calendar(request.draft.date,null,context);
+  for(const b of [result.booking,reread.booking,page.bookings[0]]){
+    assert.equal(b.route,'81');assert.equal(b.duration,60);
+  }
+});
+test('Резерв сохраняется в приложении и не меняет направление контакта',async t=>{
+  const f=await setup(t),request=await input(f);request.draft.route='reserve';
+  await f.store.transaction(async(s,p)=>{s.masters[0].reserve=true;await p(s);});
+  const result=await f.service.save(request,context);
+  assert.deepEqual(result.booking.candidateIds,['m1']);
+  assert.equal((await f.service.deal('101',context)).booking.route,'reserve');
+  assert.equal(f.contacts.get('201')[f.contactKeys.route],81);
+});
+test('Рабочий день восстанавливает часы действующего графика для каждой выделенной даты',async t=>{
+  const f=await setup(t),dates=['2026-12-01','2026-12-02'];
+  const edit=async data=>f.service.updateCalendar('m1',{revision:(await f.store.read()).revision,...data},context);
+  for(const [i,startDate] of dates.entries())await edit({kind:'pattern',rule:{mode:'5/2',startDate,start:i?'10:00':'08:00',end:'17:00'}});
+  await edit({kind:'hours',dates,shift:null});
+  const {master}=await edit({kind:'working',dates});
+  assert.deepEqual(dates.map(date=>master.exceptions[date].start),['08:00','10:00']);
+});
+
+test('Отзыв последнего доступа сохраняется для связанного мастера до явного добавления',async t=>{
+  const f=await setup(t),employee={...context,id:'8',isAdmin:false};
+  const before=await f.store.read();
+  const removed=await f.service.saveAccess({entries:[],revision:before.revision},context);
+  assert.deepEqual(removed.entries,[]);
+  const reopened=createPlanningService({crm:f.crm,store:createStore(f.directory)});
+  assert.equal((await reopened.permissions(employee)).role,'none');
+  await assert.rejects(reopened.authorize(employee,'/api/calendar'),{code:'SECTION_FORBIDDEN'});
+  assert.deepEqual((await f.store.read()).masters,before.masters);
+  const added=await reopened.saveAccess({entries:[{userId:'8',role:'master',sections:['schedule']}],revision:removed.revision},context);
+  assert.deepEqual(added.entries[0].sections,['schedule']);
+  assert.deepEqual((await reopened.permissions(employee)).sections,['schedule']);
+  assert.equal((await reopened.permissions({...employee,isAdmin:true})).role,'admin');
 });

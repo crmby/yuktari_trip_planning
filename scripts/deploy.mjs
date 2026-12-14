@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { loadLocalEnv, projectRoot } from '../src/config.js';
-import { needsCatalogChoice, catalogSummary, deploymentArguments, selectDeploymentKey } from './deploy-options.mjs';
+import { needsCatalogChoice, catalogSummary, deploymentArguments, selectDeploymentKey, confirmPortal, confirmServer } from './deploy-options.mjs';
 import { createInterface } from 'node:readline/promises';
 
 const entries = ['src', 'public', 'package.json', 'package-lock.json'];
@@ -67,14 +67,13 @@ try {
     console.log(`Источник ключа доставки: ${variable}.`);
     if (!/^[a-z0-9.-]+$/i.test(portal)) throw new Error('B24_DOMAIN должен содержать домен без протокола и пути.');
     const me = await api('/me', key);
-    if (typeof me.portal !== 'string' || me.portal.toLowerCase() !== portal.toLowerCase()) throw new Error('VibeCode: ключ доставки не подтвердил целевой портал.');
+    confirmPortal(me, portal);
     const id = encodeURIComponent(serverId);
     const server = await api(`/infra/servers/${id}`, key);
-    if (server.mode !== 'BLACKHOLE') throw new Error('Для этого проекта требуется существующий сервер в режиме BLACKHOLE. Режим доступа не изменён.');
+    confirmServer(server, serverId, process.env.APP_URL);
     const mode = process.env.APP_MODE || (process.env.VIBE_APP_KEY ? 'bitrix' : 'demo');
     if (!['demo', 'bitrix'].includes(mode)) throw new Error('Заполните APP_MODE: demo или bitrix.');
     if (mode === 'bitrix' && (!/^vibe_app_[A-Za-z0-9_-]+$/.test(process.env.VIBE_APP_KEY || '') || !/^https:\/\/[a-z0-9.-]+\/?$/i.test(process.env.APP_URL || ''))) throw new Error('Заполните VIBE_APP_KEY и точный HTTPS APP_URL для режима bitrix.');
-    if (process.env.APP_URL && (!server.appUrl || new URL(server.appUrl).origin !== new URL(process.env.APP_URL).origin)) throw new Error('VibeCode: APP_URL не совпадает с адресом выбранного сервера.');
     let catalogChoice;
     if (needsCatalogChoice(server) && process.stdin.isTTY && process.stdout.isTTY) {
       const prompt = createInterface({input:process.stdin,output:process.stdout});
@@ -93,7 +92,7 @@ try {
       runtime: 'node20', install: 'cd /opt/app && npm ci --omit=dev',
       start: 'cd /opt/app && node src/server.js', port: '3000', cleanDeploy: 'true',
       displayName: 'Планирование выездов', description: 'Планирование выездов сотрудников Юктари',
-      changelog: process.env.DEPLOY_CHANGELOG || 'Назначение мастера из Wialon больше не блокируется различием координат: точка отмечается предупреждением, график и занятость проверяются как прежде.',
+      changelog: process.env.DEPLOY_CHANGELOG || 'При перечитывании сделки сохраняются данные формы. Добавлены резервные мастера в маршрутах, переключение выходных и управление доступом. Для выбранного мастера создаётся маршрут Wialon.',
       env: JSON.stringify(runtimeEnv), dataDirs: JSON.stringify([dataDir]),
     })) form.set(name, value);
     if (catalogChoice !== undefined) form.set('showInBitrix24',String(catalogChoice));

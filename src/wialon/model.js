@@ -34,7 +34,7 @@ export function mergeCompatibility(raw, label, include) {
 }
 export function orderPayload(booking,deal,label,resourceId) {
   const point=coordinates(deal.addressValue);
-  if (!point) throw new WialonError('WIALON_COORDINATES_REQUIRED','Для отправки в Wialon заполните адрес с координатами в карточке контакта и сохраните выезд повторно.');
+  if (!point) throw new WialonError('WIALON_COORDINATES_REQUIRED','Для отправки в Wialon выберите точку на карте в заявке и сохраните выезд повторно.');
   if (deal.productsUnavailable) throw new WialonError('WIALON_PRODUCTS_UNAVAILABLE','Услуги сделки временно недоступны. Загрузите сделку и сохраните выезд повторно.');
   const installationDate=String(booking.installationDate ?? '').trim();
   // Use visible separators: a single-line Logistics view can hide line breaks.

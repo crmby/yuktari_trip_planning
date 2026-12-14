@@ -1,3 +1,5 @@
+export const RESERVE_ROUTE='reserve';
+const usesReserve=route=>!route || route===RESERVE_ROUTE;
 export const FUNNELS = ['Сервисное обслуживание юридических лиц', 'Сервисное обслуживание физических лиц', 'Продажа/Аренда', 'Безвозмездное пользование'];
 export const ROUTES = ['Светлогорск', 'Минск', 'Борисов', 'Гомель', 'Гродно'];
 export const STATUSES = { planned: 'Запланирован', enroute: 'В пути', done: 'Выполнен', cancelled: 'Отменён' };
@@ -24,6 +26,11 @@ export function shiftFor(master, date) {
   if(rule){const offset=Math.round((Date.parse(date+'T12:00:00Z')-Date.parse(rule.startDate+'T12:00:00Z'))/86400000),work=rule.mode==='5/2'?5:2,cycle=rule.mode==='5/2'?7:4;return offset%cycle<work?{start:rule.start,end:rule.end}:null;}
   return master.week[new Date(`${date}T12:00:00Z`).getUTCDay()] || null;
 }
+export function workingHours(master,date){
+  const rule=master.scheduleRules?.findLast(rule=>rule.startDate<=date);
+  const hours=shiftFor(master,date) || rule || master.week?.[new Date(date+'T12:00:00Z').getUTCDay()];
+  return hours ? {start:hours.start,end:hours.end} : {start:'09:00',end:'18:00'};
+}
 export const assignmentStatus=booking=>masterIds(booking).length?'assigned':'waiting';
 export function routesOnDate(master,date){return master.routeOverrides?.[date]?.length ? master.routeOverrides[date] : master.directions || [];}
 export function assignmentOptions(booking,state,ignoreId=booking.id){return state.masters.filter(master=>!assignmentError(master.id,booking,state,ignoreId));}
@@ -31,9 +38,9 @@ export function assignmentError(id,booking,state,ignoreId=booking.id){
   const master=state.masters.find(m=>m.id===id),shift=shiftFor(master,booking.date),start=minutes(booking.actualStart || booking.windowStart);
   if(!shift || !Number.isFinite(start) || start<minutes(shift.start) || start+booking.duration>minutes(shift.end))return 'Мастер не работает в выбранное время.';
   if(!fits(start,booking.duration,blocks(state,id,booking.date,ignoreId)))return 'Мастер занят другим выездом с учётом времени на дорогу.';
-  if(booking.route && master.routeOverrides?.[booking.date]?.length && !master.routeOverrides[booking.date].includes(booking.route))return 'У мастера на этот день назначено другое направление.';
+  if(!usesReserve(booking.route) && master.routeOverrides?.[booking.date]?.length && !master.routeOverrides[booking.date].includes(booking.route))return 'У мастера на этот день назначено другое направление.';
   const deal=state.deals?.find(deal=>deal.id===booking.dealId);
-  if(!eligible(master,booking,deal))return booking.route?'Мастер не подходит по направлению или воронке сделки.':'Мастер не входит в список резервных мастеров.';
+  if(!eligible(master,booking,deal))return !usesReserve(booking.route)?'Мастер не подходит по направлению или воронке сделки.':'Мастер не входит в список резервных мастеров.';
   return null;
 }
 export function migrateMaster(master,groups=[],funnelIds=['6','0','8','10']) {
@@ -49,12 +56,12 @@ export const masterIds = booking => Array.isArray(booking.masterIds) ? booking.m
 export function routesFor(master) { return master.directions || []; }
 export function eligible(master,draft,deal) {
   if(!master.active || master.deletedAt)return false;
-  if(!draft.route)return master.reserve===true;
+  if(usesReserve(draft.route))return master.reserve===true;
   const funnel=deal?.funnel ?? draft.funnel;
   return routesOnDate(master,draft.date).includes(draft.route) && funnel!==undefined && funnel!==null && (master.funnels || []).map(String).includes(String(funnel));
 }
 function blocks(state, masterId, date, ignoreId) {
-  return [...state.bookings,...(state.reservations || [])].filter(b => b.id !== ignoreId && b.bookingId !== ignoreId && masterIds(b).includes(masterId) && b.date === date && b.status !== 'cancelled');
+  return [...state.bookings,...(state.reservations || [])].filter(b => (!ignoreId || b.id !== ignoreId && b.bookingId !== ignoreId) && masterIds(b).includes(masterId) && b.date === date && b.status !== 'cancelled');
 }
 function fits(start, duration, bookings) {
   return bookings.every(b => start >= minutes(b.actualStart) + b.duration + BUFFER || start + duration + BUFFER <= minutes(b.actualStart));
@@ -62,7 +69,7 @@ function fits(start, duration, bookings) {
 export function validateDraft(draft, state) {
   if (!state.deals.some(d => d.id === draft.dealId)) return 'Выберите сделку.';
   if (!validDate(draft.date)) return 'Укажите корректную дату.';
-  if (!draft.route || !(state.routeOptions ? state.routeOptions.map(r => r.id) : ROUTES).includes(draft.route)) return 'Выберите маршрут из справочника.';
+  if (!draft.route || draft.route!==RESERVE_ROUTE && !(state.routeOptions ? state.routeOptions.map(r => r.id) : ROUTES).includes(draft.route)) return 'Выберите маршрут из справочника.';
   if (!draft.address?.trim()) return 'Укажите адрес обслуживания.';
   if (![30,60].includes(draft.duration)) return 'Выберите длительность: 30 или 60 минут.';
   const from = minutes(draft.windowStart), to = minutes(draft.windowEnd);
@@ -110,7 +117,7 @@ export function conflicts(booking,state){
     const shift=shiftFor(master,booking.date);
     if(!shift || start<minutes(shift.start) || start+booking.duration>minutes(shift.end))reasons.push('Выезд вне рабочего графика');
     if(!booking.manualAssignment && (!deal || !eligible(master,booking,deal,state)))reasons.push('Мастер недоступен для воронки или направления');
-    if(booking.route && master.routeOverrides?.[booking.date]?.length && !master.routeOverrides[booking.date].includes(booking.route))reasons.push('У мастера на этот день назначено другое направление');
+    if(!usesReserve(booking.route) && master.routeOverrides?.[booking.date]?.length && !master.routeOverrides[booking.date].includes(booking.route))reasons.push('У мастера на этот день назначено другое направление');
     if(master && !fits(start,booking.duration,blocks(state,id,booking.date,booking.id)))reasons.push('Пересечение выездов с учётом дороги');
   }
   return [...new Set(reasons)];

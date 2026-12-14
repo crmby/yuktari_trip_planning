@@ -1,6 +1,11 @@
+import { randomInt } from 'node:crypto';
 import { createWialonClient, WialonError } from './client.js';
 import { bookingLabel, digest, orderPayload, orderMatches, orderDifferences, differenceLabels, candidates, mappedUnits, mergeCompatibility, COMPATIBILITY_FIELD, remoteAssignment, remoteReservations, candidateFields, unixTime } from './model.js';
 
+const hasRoute=order=>Number(order?.p?.r?.id)>0;
+const routeMatches=(order,unit,booking)=>hasRoute(order) && Number(order.s)===1 &&
+  Number(order.u)===Number(unit) && Number(order.p.r.vt)===unixTime(booking.date,booking.actualStart);
+const contentMatches=(order,payload)=>orderDifferences(order,payload).every(field=>field==='x' || field==='y');
 const now=()=>new Date().toISOString();
 const safeError=error=>error instanceof WialonError ? {code:error.code,message:error.message} : {code:'WIALON_UNAVAILABLE',message:'Не удалось проверить Wialon. Подбор остановлен до восстановления соединения.'};
 export function createWialonIntegration({config={},store,portal,client=createWialonClient(config),autoStart=true}) {
@@ -87,7 +92,7 @@ export function createWialonIntegration({config={},store,portal,client=createWia
       }
       if(job.routeUncertain){
         const master=state.masters.find(m=>m.id===booking.masterId);
-        if(!order.p?.r?.id || String(order.u)!==String(master?.wialon) || Number(order.p.r.vt)!==unixTime(booking.date,booking.actualStart)){
+        if(!routeMatches(order,master?.wialon,booking)){
           if(job.code!=='WIALON_ROUTE_UNCERTAIN'){
             Object.assign(job,{status:'blocked',code:'WIALON_ROUTE_UNCERTAIN',message:'Назначение маршрута пока не подтверждено. Проверьте Logistics.'});
             show(booking,job);changed=true;
@@ -96,12 +101,14 @@ export function createWialonIntegration({config={},store,portal,client=createWia
         }
         job.routeUncertain=false;job.status='sending';changed=true;
       }
-      if(['sending','uncertain'].includes(job.status) && booking.manualAssignment && !order.p?.r?.id){
+      if(['sending','uncertain','sent'].includes(job.status) && booking.manualAssignment && booking.masterId && !hasRoute(order) && Number(order.s)<=1 && (!Number(order.u) || String(order.u)===String(state.masters.find(m=>m.id===booking.masterId)?.wialon))){
         job.status='queued';job.createUncertain=false;job.message='Назначаем маршрут в Wialon.';show(booking,job);changed=true;
+        continue;
       }
       if(['sending','uncertain'].includes(job.status) || job.code==='WIALON_ORDER_MISSING'){
         job.exportedSignature=job.signature;job.createUncertain=false;job.status='sent';job.code='';job.message='Сохранение Wialon подтверждено чтением.';show(booking,job);changed=true;
       }
+      if(job.status==='queued' && booking.manualAssignment && !hasRoute(order))continue;
       if(Number(order.s)>1)continue; // Completion/cancellation is not an implicit app action.
       const fingerprint=digest([order.uid,order.u,order.p?.r || null]);
       if(job.remoteFingerprint===fingerprint && job.status!=='conflict')continue;
@@ -156,6 +163,47 @@ export function createWialonIntegration({config={},store,portal,client=createWia
       else unit.pflds[COMPATIBILITY_FIELD]={n:COMPATIBILITY_FIELD,v:value};
     }
   }
+  async function createAssignedRoute(snapshot,booking,existing,unit) {
+    const {id,version,payload}=snapshot;
+    const routeId=randomInt(1,0x80000000);
+    const visit={id:routeId,i:0,m:0,t:0,ndt:0,vt:unixTime(booking.date,booking.actualStart)};
+    const order={...payload,id:existing?.id || 0,u:unit,p:{...existing?.p,...payload.p,r:visit},
+      callMode:existing?'update':'create'};
+    if(existing)order.uid=existing.uid;
+    else delete order.uid;
+    const ready=await change(id,version,job=>{
+      if(job.routeUncertain)return false;
+      job.routeId=routeId;job.routeUncertain=true;
+      if(existing){job.orderId=String(existing.id);job.orderUid=String(existing.uid);}
+      job.message='Создаём маршрут мастера в Logistics.';
+    });
+    if(!ready)return;
+    try {
+      await client.call('order/route_update',{itemId:Number(config.resourceId),routeId,
+        callMode:'create',n:payload.n,fu:[unit],orders:[order]});
+    } catch(error) {
+      // Only a definitive API rejection permits a subsequent manual retry.
+      if(error instanceof WialonError && /^WIALON_(1|4|7)$/.test(error.code)){
+        await change(id,version,job=>{
+          job.routeUncertain=false;job.createUncertain=false;job.status='blocked';
+          job.code=error.code;job.message='Wialon отклонил создание маршрута. '+error.message;
+        });
+        return;
+      }
+      throw error;
+    }
+    const rows=(await client.orders(config.resourceId)).filter(o=>o.p?.cid===snapshot.label);
+    const confirmed=rows[0];
+    if(rows.length!==1 || !confirmed.id || !confirmed.uid || existing && String(confirmed.uid)!==String(existing.uid)
+      || !routeMatches(confirmed,unit,booking) || !contentMatches(confirmed,payload)){
+      throw new WialonError('WIALON_ROUTE_UNCERTAIN','Wialon не подтвердил маршрут, объект и время визита. Повтор остановлен до проверки Logistics.');
+    }
+    await change(id,version,job=>{
+      Object.assign(job,{status:'sent',routeUncertain:false,createUncertain:false,orderId:String(confirmed.id),
+        orderUid:String(confirmed.uid),exportedSignature:job.signature,message:'Назначенный маршрут Wialon подтверждён.',code:''});
+    });
+    await pull();
+  }
   async function exportOne(snapshot,units){
     const {id,version}=snapshot;
     try {
@@ -167,9 +215,10 @@ export function createWialonIntegration({config={},store,portal,client=createWia
       const existing=matches[0];
       if(snapshot.orderId && (existing && (String(existing.id)!==snapshot.orderId || snapshot.orderUid && String(existing.uid)!==snapshot.orderUid) || !existing && orders.some(o=>String(o.id)===snapshot.orderId)))throw new WialonError('WIALON_IDENTITY_CHANGED','Идентификаторы заявки Wialon изменились. Автоматическое создание остановлено.');
       if(!snapshot.cancel && snapshot.orderId && !existing)throw new WialonError('WIALON_ORDER_MISSING','Связанная заявка отсутствует в Wialon. Сохраните выезд повторно для отправки новой заявки.');
+      if(snapshot.routeUncertain && !existing && !snapshot.cancel)throw new WialonError('WIALON_ROUTE_UNCERTAIN','Результат создания маршрута неизвестен. Проверьте Logistics. Повтор остановлен.');
       if(snapshot.createUncertain && !existing && !snapshot.orderId){await change(id,version,job=>{job.status='uncertain';job.message='Результат предыдущего импорта неизвестен. Автоматический повтор остановлен; проверьте Logistics.';});return;}
       if(snapshot.cancel){
-        if(existing?.p?.r?.id)throw new WialonError('WIALON_ORDER_IN_ROUTE','Выезд отменён в приложении. Удалите его из построенного маршрута Logistics вручную.');
+        if(hasRoute(existing))throw new WialonError('WIALON_ORDER_IN_ROUTE','Выезд отменён в приложении. Удалите его из построенного маршрута Logistics вручную.');
         if(existing)await client.call('order/update',{itemId:Number(config.resourceId),id:Number(existing.id),callMode:'delete'});
         await profiles(snapshot,[],units);
         await change(id,version,job=>{job.status='cancelled';job.message='Отмена передана в Wialon.';job.code='';});return;
@@ -181,29 +230,25 @@ export function createWialonIntegration({config={},store,portal,client=createWia
       const unitIds=mappedUnits(selected,state);
       if(!await change(id,version,job=>{job.touchedUnitIds=[...new Set([...(job.touchedUnitIds || []),...unitIds])];}))return;
       await profiles({...snapshot,touchedUnitIds:[...(snapshot.touchedUnitIds || []),...unitIds]},unitIds,units);
-      if(existing && (!booking.masterId || Number(existing.u)===Number(unitIds[0]) && existing.p?.r?.id) && snapshot.exportedSignature===snapshot.signature && orderDifferences(existing,snapshot.payload).every(field=>field==='x' || field==='y')){await change(id,version,job=>{job.status='sent';job.code='';job.message='Заявка передана в Wialon.';});return;}
-      if(existing?.p?.r?.id && booking.masterId && Number(existing.u)===Number(unitIds[0]) && Number(existing.p.r.vt)===unixTime(booking.date,booking.actualStart) && orderDifferences(existing,snapshot.payload).every(field=>field==='x' || field==='y')){await change(id,version,job=>{job.status='sent';job.routeUncertain=false;job.code='';job.exportedSignature=job.signature;job.message='Назначенный маршрут Wialon подтверждён.';});return;}
-      if(existing?.p?.r?.id)throw new WialonError('WIALON_ORDER_IN_ROUTE','Заявка уже в маршруте Logistics. Измените маршрут вручную; принудительная перезапись отключена.');
+      if(existing && contentMatches(existing,snapshot.payload)){
+        const assigned=booking.masterId && routeMatches(existing,unitIds[0],booking);
+        if(assigned || (!booking.masterId && snapshot.exportedSignature===snapshot.signature && !hasRoute(existing))){
+          await change(id,version,job=>{
+            job.status='sent';job.routeUncertain=false;job.createUncertain=false;job.code='';job.exportedSignature=job.signature;
+            job.message=assigned?'Назначенный маршрут Wialon подтверждён.':'Заявка передана в Wialon.';
+          });return;
+        }
+      }
+      if(hasRoute(existing) || Number(existing?.s)>1 || (Number(existing?.u)>0 && (!booking.masterId || Number(existing.u)!==Number(unitIds[0]))))throw new WialonError('WIALON_ORDER_IN_ROUTE','Заявка уже в маршруте Logistics. Измените маршрут вручную; принудительная перезапись отключена.');
       if(snapshot.routeUncertain)throw new WialonError('WIALON_ROUTE_UNCERTAIN','Проверьте назначение в Logistics. Повтор остановлен.');
       const claimed=await change(id,version,job=>{if(!existing && job.createUncertain)return false;job.status='sending';job.message='Отправка в Wialon…';if(!existing)job.createUncertain=true;});
       if(!claimed)return;
+      if(booking.masterId){await createAssignedRoute(snapshot,booking,existing,Number(unitIds[0]));return;}
       if(existing)await client.call('order/update',{...snapshot.payload,id:Number(existing.id),uid:existing.uid,p:{...existing.p,...snapshot.payload.p},callMode:'update'});
       else await client.importOrder(config.resourceId,snapshot.payload);
       const readback=(await client.orders(config.resourceId)).filter(o=>o.p?.cid===snapshot.label);
       if(readback.length!==1 || !orderMatches(readback[0],snapshot.payload))throw new WialonError('WIALON_IMPORT_UNCERTAIN','Wialon не подтвердил заявку и требования чтением. Повторный импорт остановлен.');
-      if(booking.masterId){
-        const assigned=readback[0],unit=Number(unitIds[0]);
-        if(!assigned.p?.r?.id){
-          if(snapshot.routeUncertain)throw new WialonError('WIALON_ROUTE_UNCERTAIN','Результат создания маршрута неизвестен. Проверьте Logistics; повтор остановлен.');
-          const routeId=snapshot.routeId || Date.now();
-          const ready=await change(id,version,job=>{job.routeId=routeId;job.routeUncertain=true;job.orderId=String(assigned.id);job.orderUid=String(assigned.uid);});if(!ready)return;
-          await client.call('order/route_update',{itemId:Number(config.resourceId),routeId,callMode:'create',n:'Выезд · сделка №'+booking.dealId,orders:[{...assigned,u:unit,s:1,p:{...assigned.p,r:{id:routeId,vt:unixTime(booking.date,booking.actualStart)}},callMode:'update'}]});
-        }
-        const confirmed=(await client.orders(config.resourceId)).find(o=>o.p?.cid===snapshot.label);
-        if(!confirmed?.p?.r?.id || String(confirmed.uid)!==String(assigned.uid) || Number(confirmed.s)!==1 || Number(confirmed.u)!==unit || Number(confirmed.p.r.vt)!==unixTime(booking.date,booking.actualStart))throw new WialonError('WIALON_ROUTE_UNCERTAIN','Wialon не подтвердил назначенный маршрут чтением. Проверьте Logistics.');
-        await change(id,version,job=>{job.routeUncertain=false;});
-      }
-      await change(id,version,job=>{job.status='sent';job.createUncertain=false;job.orderId=String(readback[0].id);job.orderUid=String(readback[0].uid);job.exportedSignature=job.signature;job.message=booking.masterId?'Назначенный маршрут Wialon подтверждён.':'Заявка передана в Wialon. Выберите объекты и сохраните маршрут в Logistics.';job.code='';});
+      await change(id,version,job=>{job.status='sent';job.createUncertain=false;job.orderId=String(readback[0].id);job.orderUid=String(readback[0].uid);job.exportedSignature=job.signature;job.message='Заявка передана в Wialon. Выберите объекты и сохраните маршрут в Logistics.';job.code='';});
       await pull();
     }catch(error){
       const failure=safeError(error);

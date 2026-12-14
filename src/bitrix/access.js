@@ -5,8 +5,19 @@ export const MASTER_SECTIONS=['sheet','booking','schedule','masters'];
 const linkedMasters=state=>(state.masters || []).filter(master=>!master.deletedAt && master.source!=='manual' && master.bitrixUserId);
 export function accessRows(state){
   const rows=new Map(linkedMasters(state).map(master=>[master.bitrixUserId,{userId:master.bitrixUserId,name:master.name,role:'master',sections:[...MASTER_SECTIONS]}]));
-  for(const entry of state.access || [])rows.set(entry.userId,{...entry,name:rows.get(entry.userId)?.name || entry.name,sections:[...(entry.sections || [])]});
+  for(const entry of state.access || []){
+    if(entry.role==='none'){rows.delete(entry.userId);continue;}
+    const sections=entry.role==='admin'?[...MASTER_SECTIONS]:MASTER_SECTIONS.filter(id=>entry.sections?.includes(id));
+    rows.set(entry.userId,{...entry,name:rows.get(entry.userId)?.name || entry.name,sections});
+  }
   return [...rows.values()].sort((a,b)=>(a.name || a.userId).localeCompare(b.name || b.userId,'ru'));
+}
+// The access form replaces the full list. Omitted linked employees must not
+// regain the implicit master role when the list is opened again.
+export function replaceAccess(state,entries){
+  const granted=new Set(entries.map(row=>row.userId));
+  const revoked=new Set(linkedMasters(state).map(master=>master.bitrixUserId).filter(id=>!granted.has(id)));
+  state.access=[...entries,...[...revoked].map(userId=>({userId,role:'none',sections:[]}))];
 }
 export function accessFor(context,state){
   if(context.isAdmin)return {role:'admin',sections:[...SECTIONS],portalAdmin:true};

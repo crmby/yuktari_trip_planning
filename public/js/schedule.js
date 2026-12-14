@@ -1,12 +1,18 @@
-import {shiftFor,validDate,minutes,addDays} from './planner.js';
+import {workingHours,shiftFor,validDate,minutes,addDays} from './planner.js';
 
 export function setupSchedule({state,canManage,saveCalendar,routeOptions,notify,escape,dateLabel}){
  const $=s=>document.querySelector(s);
  let month=$('#sheet-date').value.slice(0,7),selected=new Set(),anchor='',dragging=false,base=new Set();
  const master=()=>state().masters.find(m=>!m.deletedAt && m.id===$('#schedule-master').value) || state().masters.find(m=>!m.deletedAt);
+ let toggling=false;
+ function makeWorking(){return selected.size>0 && [...selected].every(date=>!shiftFor(master(),date));}
  function selection(){
   document.querySelectorAll('#month-grid [data-date]').forEach(b=>{b.classList.toggle('selected',selected.has(b.dataset.date));b.setAttribute('aria-pressed',String(selected.has(b.dataset.date)));});
   $('#selected-dates').textContent=selected.size?'Выбрано дней: '+selected.size+'. Можно выделять диапазон мышкой, Ctrl — добавить диапазон.':'Выделите дни мышкой. Ctrl — добавить диапазон.';
+  const toggle=$('#toggle-day-mode'),work=makeWorking();
+  toggle.textContent=work?'🚗 Рабочий':'☕ Выходной';toggle.dataset.working=String(work);
+  toggle.title=work?'Сделать выбранные дни рабочими':'Сделать выбранные дни выходными';
+  toggle.disabled=toggling || !selected.size || !master()?.active || !canManage();
   for(const id of ['edit-day-hours','edit-day-routes'])$('#'+id).disabled=!selected.size || !master() || !canManage();
  }
  function renderMonth(){
@@ -46,14 +52,23 @@ export function setupSchedule({state,canManage,saveCalendar,routeOptions,notify,
   await saveCalendar(m.id,{kind:'pattern',rule:data},next=>{const employee=next.masters.find(row=>row.id===m.id);employee.scheduleRules=[...(employee.scheduleRules || []).filter(r=>r.startDate<data.startDate),data].sort((a,b)=>a.startDate.localeCompare(b.startDate));},'График сохранен. Режим '+data.mode+' установлен с '+dateLabel(data.startDate));
  });
  function open(id){if(!selected.size || !master() || !canManage())return;document.querySelectorAll('#'+id+' .selected-days-label').forEach(el=>el.textContent=[...selected].sort().map(dateLabel).join(', '));$('#'+id).showModal();}
- $('#edit-day-hours').addEventListener('click',()=>{const shift=shiftFor(master(),[...selected].sort()[0]);$('#day-hours-form').elements.start.value=shift?.start || '09:00';$('#day-hours-form').elements.end.value=shift?.end || '18:00';$('#day-hours-form').elements.dayMode.value=shift?'working':'off';syncDayMode();open('day-hours-dialog');});
+ $('#edit-day-hours').addEventListener('click',()=>{const shift=workingHours(master(),[...selected].sort()[0]);$('#day-hours-form').elements.start.value=shift?.start || '09:00';$('#day-hours-form').elements.end.value=shift?.end || '18:00';open('day-hours-dialog');});
  async function saveHours(shift){
   const id=master()?.id,dates=[...selected];if(!id || !dates.length || !canManage())return;
   if(await saveCalendar(id,{kind:'hours',dates,shift},next=>{const m=next.masters.find(m=>m.id===id);m.exceptions ||= {};for(const date of dates)m.exceptions[date]=shift;},'График сохранен для выбранных дней.'))$('#day-hours-dialog').close();
  }
- function syncDayMode(){const form=$('#day-hours-form'),off=form.elements.dayMode.value==='off';for(const name of ['start','end']){form.elements[name].disabled=off;form.elements[name].required=!off;}}
- $('#day-hours-form').addEventListener('change',syncDayMode);
- $('#day-hours-form').addEventListener('submit',async event=>{event.preventDefault();if(event.currentTarget.elements.dayMode.value==='off'){await saveHours(null);return;}const values=Object.fromEntries(new FormData(event.currentTarget)),data={start:values.start,end:values.end};if(!(minutes(data.end)>minutes(data.start))){notify('Окончание работы должно быть позже начала.',true);return;}await saveHours(data);});
+ $('#toggle-day-mode').addEventListener('click',async()=>{
+  if(toggling || !master()?.active || !selected.size || !canManage())return;
+  const id=master().id,dates=[...selected],work=makeWorking();
+  toggling=true;selection();
+  try{
+   await saveCalendar(id,work?{kind:'working',dates}:{kind:'hours',dates,shift:null},next=>{
+    const m=next.masters.find(row=>row.id===id);m.exceptions ||= {};
+    for(const date of dates)m.exceptions[date]=work?workingHours(m,date):null;
+   },work?'График сохранён. Выбранные дни рабочие.':'График сохранён. Выбранные дни выходные.');
+  }finally{toggling=false;selection();}
+ });
+ $('#day-hours-form').addEventListener('submit',async event=>{event.preventDefault();const values=Object.fromEntries(new FormData(event.currentTarget)),data={start:values.start,end:values.end};if(!(minutes(data.end)>minutes(data.start))){notify('Окончание работы должно быть позже начала.',true);return;}await saveHours(data);});
  $('#edit-day-routes').addEventListener('click',()=>{
   const m=master();if(!m)return;
   $('#day-routes-options').innerHTML=routeOptions().map(r=>{const count=[...selected].filter(date=>m.routeOverrides?.[date]?.includes(r.id)).length;return '<label class="check"><input type="checkbox" name="routes" value="'+escape(r.id)+'" '+(count===selected.size?'checked':'')+' data-mixed="'+(count>0 && count<selected.size)+'">'+escape(r.label)+'</label>';}).join('');

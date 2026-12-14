@@ -1,4 +1,5 @@
 import { loadLocalEnv, readConfig } from '../src/config.js';
+import { deploymentArguments, selectDeploymentKey, confirmPortal, confirmServer } from './deploy-options.mjs';
 
 const base = 'https://vibecode.bitrix24.tech/v1';
 
@@ -26,25 +27,24 @@ async function get(path, key, label) {
 }
 
 try {
+  const { keySource, dryRun } = deploymentArguments(process.argv.slice(2));
+  if (dryRun) throw new Error('Допустимые параметры проверки: --key-source=app или --key-source=api.');
   loadLocalEnv();
-  const { VIBE_API_KEY: key, SERVER_ID: serverId } = process.env;
-  const { portal } = readConfig();
-  if (!key || !serverId || !portal) throw new Error('Заполните VIBE_API_KEY, SERVER_ID и B24_DOMAIN в локальном .env.');
+  const { key, variable } = selectDeploymentKey(process.env, keySource);
+  const { SERVER_ID: serverId } = process.env;
+  const { portal, appUrl } = readConfig();
+  if (!serverId || !portal || !appUrl) throw new Error('Заполните SERVER_ID, B24_DOMAIN и APP_URL в локальном .env.');
+  console.log(`Источник ключа доставки: ${variable}.`);
   const me = await get('/me', key, 'Проверка ключа');
-  const actual = typeof me?.portal === 'string' ? me.portal : me?.portal?.domain;
-  if (typeof actual !== 'string') throw new Error('Ключ принят, но домен портала не распознан в ответе. Принадлежность порталу не подтверждена.');
-  if (actual.replace(/^https?:\/\//, '').replace(/\/$/, '').toLowerCase() !== portal.toLowerCase()) {
-    throw new Error('Ключ принят, но относится к другому порталу. Проверка сервера остановлена.');
-  }
+  confirmPortal(me, portal);
   console.log('Домен портала совпадает с настройками.');
-  const server = await get(`/infra/servers/${encodeURIComponent(serverId)}/ssh`, key, 'Доступ к серверу');
-  if (!['BLACKHOLE', 'OPEN'].includes(server?.mode)) throw new Error('Сервер доступен, но его режим не распознан.');
-  console.log(`Режим сервера: ${server.mode}.`);
-  if (server.mode === 'OPEN') console.log('Подготовленный скрипт деплоя требует BLACKHOLE; режим не изменялся.');
+  const server = await get(`/infra/servers/${encodeURIComponent(serverId)}`, key, 'Доступ к серверу');
+  confirmServer(server, serverId, appUrl);
+  console.log('SERVER_ID, APP_URL и режим BLACKHOLE подтверждены.');
   console.log('Проверка завершена. Деплой и удалённые команды не выполнялись.');
 } catch (error) {
   // Print only locally composed messages, never exceptions from the .env loader.
-  const safe = /^(Проверка ключа:|Доступ к серверу:|Заполните VIBE_API_KEY,|Ключ принят,|Сервер доступен,)/.test(error.message || '');
+  const safe = /^(Проверка ключа:|Доступ к серверу:|Заполните |VibeCode:|Для этого проекта|Допустим|APP_URL |B24_DOMAIN )/.test(error.message || '');
   console.error(safe ? error.message : 'Не удалось проверить подключение. Проверьте локальную конфигурацию; значения не выводятся.');
   process.exitCode = 1;
 }

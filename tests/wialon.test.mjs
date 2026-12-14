@@ -28,6 +28,17 @@ async function setup(t){
     async importOrder(resourceId,payload){calls.push('import');const id=nextOrderId++;remote.push({...structuredClone(payload),id,uid:1000+id,s:0});},
     async call(method,input){calls.push(method);
       if(method==='item/update_profile_field')units.find(u=>u.id===input.itemId).pflds={1:{n:input.n,v:input.v}};
+      else if(method==='order/route_update'){
+        const [order]=input.orders;
+        assert.deepEqual(input.fu,[order.u]);
+        assert.equal(input.callMode,'create');
+        assert.equal(order.p.r.id,input.routeId);
+        assert.equal(order.p.r.i,0);
+        const id=order.id || nextOrderId++;
+        const row={...structuredClone(order),id,uid:order.uid || 1000+id,s:1};
+        if(order.callMode==='create')remote.push(row);
+        else remote[remote.findIndex(o=>o.id===id)]=row;
+      }
       else if(method==='order/update'){
         const index=remote.findIndex(o=>o.id===input.id);
         if(input.callMode==='delete')remote.splice(index,1);else remote[index]={...remote[index],...structuredClone(input)};
@@ -362,13 +373,13 @@ test('Выбранный мастер получает маршрут на вр�
   f.client.call=async(method,params)=>{
     if(method!=='order/route_update')return call(method,params);
     routes++;assert.equal(params.callMode,'create');assert.equal(params.orders.length,1);
-    const order=params.orders[0];assert.equal(order.u,102);assert.equal(order.id,f.remote[0].id);
+    const order=params.orders[0];assert.equal(order.u,102);assert.equal(order.id,0);assert.equal(order.callMode,'create');
     assert.equal(order.p.r.vt,unixTime('2026-11-25','09:00'));assert.equal(order.p.r.id,params.routeId);
-    f.remote[0]=structuredClone(order);
+    return call(method,params);
   };
   await f.store.transaction(async(s,p)=>{const b=s.bookings[0];Object.assign(b,{masterId:'m2',masterIds:['m2'],manualAssignment:true});f.integration.capture(s,b,deal);await p(s);});
   await f.integration.flush();await f.integration.pull();await f.integration.flush();
-  assert.equal(routes,1);assert.equal(f.remote.length,1);
+  assert.equal(routes,1);assert.equal(f.remote.length,1);assert.equal(f.calls.includes('import'),false);
   const state=await f.store.read();assert.equal(state.bookings[0].masterId,'m2');assert.equal(state.wialonJobs[0].status,'sent');
 });
 
@@ -381,7 +392,30 @@ test('Потеря ответа при построении маршрута н�
   await f.store.transaction(async(s,p)=>{const b=s.bookings[0];Object.assign(b,{masterId:'m2',masterIds:['m2'],manualAssignment:true});f.integration.capture(s,b,deal);await p(s);});
   await f.integration.flush();await f.integration.pull();await f.integration.flush();
   assert.equal(routes,1);assert.equal((await f.store.read()).wialonJobs[0].code,'WIALON_ROUTE_UNCERTAIN');
-  f.remote[0]=order;
+  f.remote[0]={...order,id:20,uid:120,s:1};
   await f.integration.pull();await f.integration.flush();
   assert.equal(routes,1);assert.equal((await f.store.read()).wialonJobs[0].status,'sent');
+});
+
+test('Назначение из листа включает уже импортированную заявку в маршрут без нового импорта',async t=>{
+  const f=await lifecycle(t),saved=await f.service.save(await f.request(),context);
+  await f.integration.flush();
+  const uid=f.remote[0].uid;
+  f.remote[0].p.r={id:'0'};await f.integration.pull();
+  await f.service.assignMaster(saved.booking.id,{masterId:'m1',revision:(await f.store.read()).revision},context);
+  await f.integration.flush();await f.integration.pull();await f.integration.flush();
+  assert.equal(f.remote.length,1);assert.equal(f.remote[0].uid,uid);
+  assert.equal(f.remote[0].u,101);assert.ok(f.remote[0].p.r.id>0);
+  assert.equal(f.calls.filter(v=>v==='import').length,1);
+  assert.equal(f.calls.filter(v=>v==='order/route_update').length,1);
+});
+
+test('Ранее отправленная заявка с выбранным объектом без маршрута получает маршрут при сверке',async t=>{
+  const f=await setup(t);await f.integration.flush();
+  const oldUid=f.remote[0].uid;
+  Object.assign(f.remote[0],{s:1,u:102});
+  await f.store.transaction(async(s,p)=>{Object.assign(s.bookings[0],{masterId:'m2',masterIds:['m2'],manualAssignment:true});await p(s);});
+  await f.integration.pull();await f.integration.flush();await f.integration.pull();
+  assert.equal(f.remote[0].uid,oldUid);assert.equal(f.remote[0].u,102);assert.ok(f.remote[0].p.r?.id);
+  assert.equal(f.calls.filter(v=>v==='order/route_update').length,1);
 });

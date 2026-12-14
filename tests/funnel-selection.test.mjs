@@ -52,3 +52,14 @@ test('возврат Wialon проверяет воронку, а для зая�
   assert.throws(()=>remoteAssignment(order,draft,state),{code:'WIALON_MASTER_UNAVAILABLE'});
   assert.equal(remoteAssignment(order,{...draft,route:''},state).masterId,'legal');
 });
+
+test('Резерв выбирается явно, доступны только свободные резервные мастера в смене',()=>{
+  const {state,draft}=setup();
+  for(const m of state.masters)m.reserve=['legal','off','other-day'].includes(m.id);
+  draft.route='reserve';
+  assert.deepEqual(findSlot(draft,state).masterIds,['legal','other-day']);
+  assert.deepEqual(assignmentOptions(draft,state).map(m=>m.id),['legal','other-day']);
+  state.bookings=[{...draft,id:'busy',masterIds:['legal'],status:'planned'}];
+  assert.deepEqual(candidates(draft,state).map(m=>m.id),['other-day']);
+  assert.match(findSlot({...draft,route:''},state).error,/маршрут/);
+});

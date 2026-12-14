@@ -37,13 +37,24 @@ export function setupMaps({field,notify,escape,masterNames,state,api,live}){
   const $=s=>document.querySelector(s);let addressMap,addressMarker,sheetMap,points,searchGeneration=0,mapGeneration=0;
   async function make(id){const L=await leaflet(),map=L.map(id).setView([53.9,27.56],11);L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:19,attribution:'© <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">OpenStreetMap</a>'}).addTo(map);return map;}
   function choose(address,lat,lon){field('address').value=address;field('lat').value=String(lat);field('lon').value=String(lon);field('address').dispatchEvent(new Event('input',{bubbles:true}));if(addressMarker)addressMarker.remove();addressMarker=window.L.circleMarker([lat,lon],{radius:9}).addTo(addressMap);addressMap.setView([lat,lon],17);}
-  $('#address-map-toggle').addEventListener('click',async()=>{try{
+  let addressLoading;
+  async function showAddressMap(){try{
+    if(!$('#address-map-panel').hidden && addressMap){addressMap.invalidateSize();return;}
     $('#address-map-panel').hidden=false;$('#address-map-query').value=field('address').value;
-    addressMap ||= await make('address-map');addressMap.invalidateSize();
+    addressLoading ||= make('address-map');
+    addressMap=await addressLoading;
+    if($('#view-booking').hidden){$('#address-map-panel').hidden=true;return;}
+    addressMap.invalidateSize();
     addressMap.off('click');addressMap.on('click',event=>{const address=field('address').value.trim();if(!address){notify('Сначала найдите или введите адрес.',true);return;}choose(address,event.latlng.lat,event.latlng.lng);});
     addressMarker?.remove();addressMap.setView([53.9,27.56],11);
-    const lat=Number(field('lat').value),lon=Number(field('lon').value);if(field('lat').value && field('lon').value)choose(field('address').value,lat,lon);
-  }catch(error){notify(error.message,true);}});
+    const lat=Number(field('lat').value),lon=Number(field('lon').value);if(field('lat').value && field('lon').value){
+      addressMarker=window.L.circleMarker([lat,lon],{radius:9}).addTo(addressMap);
+      addressMap.setView([lat,lon],17);
+    }
+  }catch(error){addressLoading=null;notify(error.message,true);}}
+  $('#address-map-toggle').addEventListener('click',async()=>{
+    await showAddressMap();$('#address-map-query').value=field('address').value;$('#address-map-query').focus();
+  });
   field('address').form.addEventListener('reset',()=>{searchGeneration++;});
   $('#address-map-query').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();$('#address-map-search').click();}});
   $('#address-map-search').addEventListener('click',async()=>{const generation=++searchGeneration,query=$('#address-map-query').value.trim();if(!query)return;
@@ -84,4 +95,5 @@ export function setupMaps({field,notify,escape,masterNames,state,api,live}){
   }
   $('#show-sheet-map').addEventListener('click',()=>{$('#map-date').value=$('#sheet-date').value;$('#sheet-map-dialog').showModal();void show();});
   $('#reload-sheet-map').addEventListener('click',show);
+  return showAddressMap;
 }

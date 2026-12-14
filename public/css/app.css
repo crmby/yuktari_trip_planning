@@ -36,3 +36,5 @@ input[type=search]::-webkit-search-cancel-button{appearance:none;width:12px;heig
 .map-canvas{height:360px;min-width:250px;z-index:0}.map-dialog{width:min(1000px,94vw)}.map-dialog .map-canvas{height:480px}.address-tools{margin:12px 0}#address-map-results{display:grid;gap:8px;margin:12px 0}dialog [data-dialog-notice]{position:sticky;top:0;z-index:1100}.leaflet-container{font-family:inherit}
 
 #toggle-day-mode{min-width:135px}#toggle-day-mode[data-working="true"]{background:#e5f7ed;color:#14733d;border-color:#abdebe}#view-access>label{margin:12px 0}#add-access-employee{margin-bottom:16px}
+
+#address-map-results:empty,#address-hint:empty{display:none}#address-map-results{gap:2px;max-height:230px;overflow:auto}#address-map-results .button{justify-content:flex-start;text-align:left;white-space:normal;height:auto;padding:9px 12px}#address-map-results [aria-selected=true]{background:#e2f2ff;color:#0066c4}#address-hint{margin:0 0 10px}

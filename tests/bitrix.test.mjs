@@ -1,3 +1,4 @@
+import {calendarBase} from '../public/js/planner.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, rm, readFile } from 'node:fs/promises';
@@ -765,4 +766,17 @@ test('Отзыв последнего доступа сохраняется дл
   assert.deepEqual(added.entries[0].sections,['schedule']);
   assert.deepEqual((await reopened.permissions(employee)).sections,['schedule']);
   assert.equal((await reopened.permissions({...employee,isAdmin:true})).role,'admin');
+});
+
+test('Изменения выездов, других дней и направлений не блокируют график, конфликт тех же часов блокируется',async t=>{
+  const f=await setup(t),initial=await f.store.read(),master=initial.masters[0];
+  const edit=payload=>f.service.updateCalendar('m1',{...payload,revision:initial.revision,calendarBase:calendarBase(master,payload)},context);
+  await f.store.transaction(async(s,p)=>{s.wialonSnapshotAt=123;await p(s);});
+  const dates=['2026-12-16'];
+  await edit({kind:'hours',dates,shift:null});
+  await edit({kind:'routes',dates,routes:['81']});
+  await edit({kind:'hours',dates:['2026-12-17'],shift:null});
+  await assert.rejects(edit({kind:'hours',dates,shift:{start:'08:00',end:'17:00'}}),{code:'STATE_CHANGED'});
+  await assert.rejects(edit({kind:'routes',dates,routes:['82']}),{code:'STATE_CHANGED'});
+  assert.deepEqual((await f.store.read()).masters[0].routeOverrides[dates[0]],['81']);
 });

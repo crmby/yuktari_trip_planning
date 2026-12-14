@@ -29,6 +29,10 @@ test('сервис отдаёт только каркас и health; конфи�
   assert.equal((await fetch(base + '/api/trips')).status, 503);
   assert.equal((await fetch(base, { method: 'POST' })).status, 405);
   assert.equal((await fetch(base, { method: 'HEAD' })).status, 200);
+  const directory=await fetch(base+'/addresses/cities.json');
+  assert.equal(directory.headers.get('content-encoding'),'gzip');
+  assert.equal((await directory.json())[0][0],'Минск');
+  assert.equal((await fetch(base+'/addresses/../package.json')).status,404);
   const health = await fetch(base + '/health');
   assert.equal(health.status, 200); assert.equal((await health.json()).version, version);
   assert.equal((await (await fetch(base + '/api/runtime')).json()).version,version);

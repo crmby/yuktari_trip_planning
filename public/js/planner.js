@@ -31,6 +31,16 @@ export function workingHours(master,date){
   const hours=shiftFor(master,date) || rule || master.week?.[new Date(date+'T12:00:00Z').getUTCDay()];
   return hours ? {start:hours.start,end:hours.end} : {start:'09:00',end:'18:00'};
 }
+// Compare only the part of this master's calendar that the edit will replace.
+export function calendarBase(master,{kind,dates=[]}){
+  if(kind==='pattern')return JSON.stringify((master.scheduleRules || []).map(r=>[r.startDate,r.mode,r.start,r.end]));
+  return JSON.stringify([...new Set(dates)].sort().map(date=>{
+    if(kind==='routes')return [date,...(master.routeOverrides?.[date] || [])];
+    const current=shiftFor(master,date);
+    const defaults=kind==='working'?workingHours(master,date):null;
+    return [date,current?.start,current?.end,defaults?.start,defaults?.end,Object.hasOwn(master.exceptions || {},date)];
+  }));
+}
 export const assignmentStatus=booking=>masterIds(booking).length?'assigned':'waiting';
 export function routesOnDate(master,date){return master.routeOverrides?.[date]?.length ? master.routeOverrides[date] : master.directions || [];}
 export function assignmentOptions(booking,state,ignoreId=booking.id){return state.masters.filter(master=>!assignmentError(master.id,booking,state,ignoreId));}

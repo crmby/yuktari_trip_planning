@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { AppError, requireId } from './errors.js';
-import { workingHours, addressPoint, findSlot, validateDraft, minutes, time, validDate, masterIds, migrateMaster,assignmentError } from '../../public/js/planner.js';
+import { calendarBase, workingHours, addressPoint, findSlot, validateDraft, minutes, time, validDate, masterIds, migrateMaster,assignmentError } from '../../public/js/planner.js';
 import { accessFor,accessRows,replaceAccess,requireSection,requireAdmin,MASTER_SECTIONS } from './access.js';
 import { DEAL_PAGE_SIZE } from './crm.js';
 
@@ -280,9 +280,12 @@ export function createPlanningService({ crm, store, managerIds = [], appUrl, wia
     }
     return store.transaction(async(state,persist)=>{
       requireAdmin(accessFor(context,state));
-      if(input.revision!==state.revision)throw new AppError(409,'STATE_CHANGED','Настройки изменились. Подгрузите данные и повторите изменение.');
       const master=state.masters.find(m=>m.id===id && !m.deletedAt);
       if(!master)throw new AppError(404,'MASTER_NOT_FOUND','Мастер не найден.');
+      const conflict=input.calendarBase===undefined
+        ? input.revision!==state.revision
+        : input.calendarBase!==calendarBase(master,{kind:input.kind,dates});
+      if(conflict)throw new AppError(409,'STATE_CHANGED','Этот график уже изменён. Обновите данные и проверьте выбранные дни перед сохранением.');
       if(input.kind==='pattern'){
         const rules=[...(master.scheduleRules || []).filter(r=>r.startDate<rule.startDate),rule];
         if(rules.length>100)throw new AppError(400,'INVALID_SCHEDULE','Слишком много правил графика.');master.scheduleRules=rules;

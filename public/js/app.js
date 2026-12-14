@@ -1,6 +1,6 @@
 import {addressPoint,setupMaps,locality} from './maps.js';
 import {setupSchedule} from './schedule.js';
-import { RESERVE_ROUTE, FUNNELS, ROUTES, STATUSES, DEMO_DATE, minutes, time, validDate, shiftFor, conflicts, findSlot, createDemoState, migrateDemoState, masterIds, routesFor,assignmentError,assignmentStatus,assignmentOptions,eligible } from './planner.js';
+import { calendarBase, RESERVE_ROUTE, FUNNELS, ROUTES, STATUSES, DEMO_DATE, minutes, time, validDate, shiftFor, conflicts, findSlot, createDemoState, migrateDemoState, masterIds, routesFor,assignmentError,assignmentStatus,assignmentOptions,eligible } from './planner.js';
 
 import { api, runtime } from './bridge.js';
 import { createPicker } from './picker.js';
@@ -208,8 +208,6 @@ function draftFromForm() {
 }
 function renderDealInfo() {
   const deal = state.deals.find(d => d.id === field('dealId').value);
-  const addressLink=$('#contact-address-link');addressLink.hidden=!live || !deal;
-  if(live && deal)addressLink.href='https://'+runtimeInfo.portal+'/crm/contact/details/'+deal.contactId+'/';
   field('address').readOnly=false;
   $('#deal-info').innerHTML = deal ? `<p><strong>${escape(deal.client)}</strong> · ${escape(deal.phone || '')}</p><p class="muted">${escape(funnelLabel(deal))}</p>${productsNotice(deal)}<ul class="product-list">${deal.products.map(p => `<li><span>${escape(p.name)} × ${escape(p.quantity ?? 1)}</span><span>${money(p.price, p.currency)}</span></li>`).join('')}</ul>` : '';
 }
@@ -596,8 +594,11 @@ async function loadLiveCalendar(more = false) {
 async function saveCalendar(id,payload,change,message){
   if(!live)return commit(change,message);
   try{
-    const result=await api('/masters/'+encodeURIComponent(id)+'/calendar',{...payload,revision:state.revision});
-    state.masters=state.masters.map(master=>master.id===result.master.id?result.master:master);state.revision=result.revision;
+    const master=state.masters.find(m=>m.id===id);
+    const result=await api('/masters/'+encodeURIComponent(id)+'/calendar',{
+      ...payload,revision:state.revision,calendarBase:calendarBase(master,payload)
+    });
+    state.masters=state.masters.map(master=>master.id===result.master.id?result.master:master);state.revision=Math.max(state.revision,result.revision);
     renderAll();notify(message);return true;
   }catch(error){notify(error.message,true);return false;}
 }

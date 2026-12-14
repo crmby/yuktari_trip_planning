@@ -1,3 +1,4 @@
+import {searchAddress} from './addresses.js';
 import {boundaries} from './districts.js';
 import {validDate,masterIds,addressPoint} from './planner.js';
 
@@ -27,43 +28,114 @@ async function leaflet(){
     script.onload=()=>resolve(window.L);script.onerror=()=>{library=null;reject(Error('Не удалось загрузить карту.'));};document.head.append(script);
   });return library;
 }
-async function search(query){
-  const response=await fetch('https://photon.komoot.io/api/?'+new URLSearchParams({q:query,limit:'6',lat:'53.9',lon:'27.56'}),{signal:AbortSignal.timeout(10000),referrerPolicy:'no-referrer'});
-  if(!response.ok)throw Error('Поиск адреса временно недоступен.');
-  const data=await response.json();return (data.features || []).filter(f=>f.geometry?.type==='Point');
-}
-const label=f=>[f.properties.city || f.properties.town || f.properties.village,f.properties.district,f.properties.street || f.properties.name,f.properties.housenumber,f.properties.country].filter(Boolean).join(', ');
 export function setupMaps({field,notify,escape,masterNames,state,api,live}){
   const $=s=>document.querySelector(s);let addressMap,addressMarker,sheetMap,points,searchGeneration=0,mapGeneration=0;
   async function make(id){const L=await leaflet(),map=L.map(id).setView([53.9,27.56],11);L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:19,attribution:'© <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">OpenStreetMap</a>'}).addTo(map);return map;}
-  function choose(address,lat,lon){field('address').value=address;field('lat').value=String(lat);field('lon').value=String(lon);field('address').dispatchEvent(new Event('input',{bubbles:true}));if(addressMarker)addressMarker.remove();addressMarker=window.L.circleMarker([lat,lon],{radius:9}).addTo(addressMap);addressMap.setView([lat,lon],17);}
-  let addressLoading;
-  async function showAddressMap(){try{
-    if(!$('#address-map-panel').hidden && addressMap){addressMap.invalidateSize();return;}
-    $('#address-map-panel').hidden=false;$('#address-map-query').value=field('address').value;
-    addressLoading ||= make('address-map');
-    addressMap=await addressLoading;
-    if($('#view-booking').hidden){$('#address-map-panel').hidden=true;return;}
-    addressMap.invalidateSize();
-    addressMap.off('click');addressMap.on('click',event=>{const address=field('address').value.trim();if(!address){notify('Сначала найдите или введите адрес.',true);return;}choose(address,event.latlng.lat,event.latlng.lng);});
-    addressMarker?.remove();addressMap.setView([53.9,27.56],11);
-    const lat=Number(field('lat').value),lon=Number(field('lon').value);if(field('lat').value && field('lon').value){
-      addressMarker=window.L.circleMarker([lat,lon],{radius:9}).addTo(addressMap);
-      addressMap.setView([lat,lon],17);
+  const input=field('address'),results=$('#address-map-results'),hint=$('#address-hint');
+  let timer,addressLoading,selection=-1,matchedAddress='';
+  function cancel(){
+    clearTimeout(timer);searchGeneration++;results.replaceChildren();selection=-1;
+    input.setAttribute('aria-expanded','false');input.removeAttribute('aria-activedescendant');
+  }
+  function mark({lat,lon},exact){
+    addressMarker?.remove();
+    addressMarker=window.L.circleMarker([lat,lon],{radius:9,color:exact?'#0075ff':'#b77a04',fillOpacity:exact?0.65:0.1}).addTo(addressMap);
+    addressMap.setView([lat,lon],exact?17:15);
+  }
+  function choose(address,p){
+    cancel();
+    input.value=address;field('lat').value=String(p.lat);field('lon').value=String(p.lon);
+    matchedAddress=address;
+    mark(p,true);hint.textContent='Точка выбрана. При сохранении выезда она запишется в контакт.';
+    input.dispatchEvent(new Event('change',{bubbles:true}));
+  }
+  function preview(p){
+    if(p.street || p.house)mark(p,false);
+    else {addressMarker?.remove();addressMap.setView([p.lat,p.lon],12);}
+  }
+  function suggest(items){
+    for(const [index,p] of items.entries()){
+      const button=document.createElement('button');
+      button.type='button';button.className='button';button.textContent=p.label;
+      button.id='address-option-'+index;button.setAttribute('role','option');button.tabIndex=-1;
+      button.addEventListener('pointerdown',e=>e.preventDefault());
+      button.onclick=()=>{
+        if(p.house){choose(p.label,p);return;}
+        cancel();preview(p);input.value=p.label+', ';input.focus();
+        hint.textContent=p.street?'Добавьте номер дома или поставьте точку вручную.':'Укажите улицу и дом.';
+      };
+      results.append(button);
     }
-  }catch(error){addressLoading=null;notify(error.message,true);}}
-  $('#address-map-toggle').addEventListener('click',async()=>{
-    await showAddressMap();$('#address-map-query').value=field('address').value;$('#address-map-query').focus();
+    input.setAttribute('aria-expanded',String(items.length>0));
+  }
+  async function lookup(fromContact){
+    const query=input.value.trim(),generation=searchGeneration;
+    if(query.length<2)return;
+    hint.textContent='Ищем адрес…';
+    try{
+      const items=await searchAddress(query);
+      if(generation!==searchGeneration || input.value.trim()!==query)return;
+      const best=items[0];
+      if(!best){hint.textContent='Адрес не найден. Проверьте город и улицу или поставьте точку вручную.';return;}
+      if(best.exact){
+        choose(input.value,best);
+        hint.textContent=fromContact?'Дом найден по адресу контакта. Проверьте точку на карте.':'Дом найден. Проверьте точку на карте.';
+        return;
+      }
+      preview(best);
+      hint.textContent=best.numberMissing?'Дом не найден. Показана улица. Уточните адрес или поставьте точку вручную.':'Выберите адрес из списка или уточните номер дома.';
+      if(document.activeElement===input)suggest(items);
+    }catch(error){if(generation===searchGeneration)hint.textContent=error.message;}
+  }
+  async function showAddressMap(){
+    if(!$('#address-map-panel').hidden && addressMap){addressMap.invalidateSize();return;}
+    $('#address-map-panel').hidden=false;
+    const generation=searchGeneration;
+    try{
+      addressLoading ||= make('address-map');
+      addressMap=await addressLoading;
+      if($('#view-booking').hidden){$('#address-map-panel').hidden=true;return;}
+      addressMap.invalidateSize();
+      addressMap.off('click');addressMap.on('click',event=>{
+        const text=input.value.trim();
+        if(!text){notify('Сначала введите адрес.',true);return;}
+        choose(text,{lat:event.latlng.lat,lon:event.latlng.lng});
+      });
+      if(generation!==searchGeneration)return;
+      addressMarker?.remove();addressMap.setView([53.9,27.56],11);
+      const point=addressPoint('|'+field('lat').value+';'+field('lon').value);
+      if(point){
+        matchedAddress=input.value;mark(point,true);
+        hint.textContent='Показана точка из контакта.';
+      }else if(input.value.trim())await lookup(true);
+    }catch(error){addressLoading=null;notify(error.message,true);}
+  }
+  input.form.addEventListener('reset',()=>{cancel();matchedAddress='';hint.textContent='';});
+  input.addEventListener('input',()=>{
+    cancel();matchedAddress='';field('lat').value='';field('lon').value='';
+    addressMarker?.remove();hint.textContent='';
+    if(input.value.trim().length>=2)timer=setTimeout(()=>lookup(false),220);
   });
-  field('address').form.addEventListener('reset',()=>{searchGeneration++;});
-  $('#address-map-query').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();$('#address-map-search').click();}});
-  $('#address-map-search').addEventListener('click',async()=>{const generation=++searchGeneration,query=$('#address-map-query').value.trim();if(!query)return;
-    try{const results=await search(query);if(generation!==searchGeneration)return;const container=$('#address-map-results');container.replaceChildren();if(!results.length){container.textContent='Адрес не найден. Уточните город, улицу и дом.';return;}
-      for(const feature of results){const button=document.createElement('button');button.type='button';button.className='button';button.textContent=label(feature);button.onclick=()=>{choose(label(feature),feature.geometry.coordinates[1],feature.geometry.coordinates[0]);container.replaceChildren();};container.append(button);}
-    }catch(error){notify(error.message,true);}
+  input.addEventListener('keydown',event=>{
+    if(event.key==='Escape'){cancel();return;}
+    const items=[...results.children];
+    if(event.key==='Enter'){
+      event.preventDefault();
+      if(items.length)items[Math.max(0,selection)].click();
+      else if(!matchedAddress){cancel();void lookup(false);}
+      return;
+    }
+    if(!items.length || !['ArrowUp','ArrowDown'].includes(event.key))return;
+    event.preventDefault();
+    selection=(selection+(event.key==='ArrowDown'?1:-1)+items.length)%items.length;
+    items.forEach((b,i)=>b.setAttribute('aria-selected',String(i===selection)));
+    input.setAttribute('aria-activedescendant',items[selection].id);
+    items[selection].scrollIntoView({block:'nearest'});
   });
-  // Editing plain text invalidates the previous point; a selected map result restores it.
-  field('address').addEventListener('input',event=>{if(event.isTrusted){field('lat').value='';field('lon').value='';addressMarker?.remove();}});
+  input.addEventListener('focus',()=>{
+    if(!matchedAddress && input.value.trim().length>=2 && !results.children.length){cancel();timer=setTimeout(()=>lookup(false),180);}
+  });
+  input.addEventListener('blur',()=>{results.replaceChildren();input.setAttribute('aria-expanded','false');});
   async function show(){
     const date=$('#map-date').value,generation=++mapGeneration;if(!validDate(date)){$('#reload-sheet-map').disabled=false;notify('Выберите дату обслуживания.',true);return;}
     $('#reload-sheet-map').disabled=true;$('#sheet-map-status').textContent='Загружаем выезды…';
@@ -76,9 +148,14 @@ export function setupMaps({field,notify,escape,masterNames,state,api,live}){
       let shown=0,missing=0;
       const pins=new Map();
       for(const b of bookings){const deal=deals.find(d=>d.id===b.dealId);if(b.date!==date || b.status==='cancelled' || !deal)continue;
-        const point=addressPoint(deal.addressValue) || (b.lat && b.lon?{lat:Number(b.lat),lon:Number(b.lon)}:null);
+        let point=addressPoint(deal.addressValue) || (b.lat && b.lon?{lat:Number(b.lat),lon:Number(b.lon)}:null);
         if(locality(b.address,point).city!=='Минск')continue;
-        if(!point){missing++;continue;}
+        if(!point){
+          const [match]=await searchAddress(b.address).catch(()=>[]);
+          if(generation!==mapGeneration)return;
+          if(!match?.exact){missing++;continue;}
+          point=match;
+        }
         const key=point.lat+','+point.lon;
         const pin=pins.get(key) || {point,assigned:true,entries:[]};
         const ids=masterIds(b);

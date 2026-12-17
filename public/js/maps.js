@@ -143,7 +143,7 @@ export function setupMaps({field,notify,escape,masterNames,state,api,live}){
       sheetMap ||= await make('sheet-map');sheetMap.invalidateSize();points?.remove();points=window.L.featureGroup().addTo(sheetMap);
       let bookings=[],deals=[];
       if(live()){
-        let cursor='',pages=0;do{const page=await api('/calendar?'+new URLSearchParams({date,...(cursor?{cursor}:{})}));if(generation!==mapGeneration)return;bookings.push(...page.bookings);deals.push(...page.deals);cursor=page.next || '';if(++pages>300)throw Error('Слишком много выездов для карты.');}while(cursor);
+        let cursor='',pages=0;do{const page=await api('/calendar?'+new URLSearchParams({date,view:'map',...(cursor?{cursor}:{})}));if(generation!==mapGeneration)return;bookings.push(...page.bookings);deals.push(...page.deals);cursor=page.next || '';if(++pages>300)throw Error('Слишком много выездов для карты.');}while(cursor);
       }else{bookings=state().bookings;deals=state().deals;}
       let shown=0,missing=0;
       const pins=new Map();

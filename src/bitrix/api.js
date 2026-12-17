@@ -34,6 +34,10 @@ export function createBitrixApi(config, dependencies = {}) {
     const body = () => suppliedBody === undefined ? readBody(req) : suppliedBody;
     try {
       const context = await service.authorize({ ...await authenticate(req,options), ...options, portal: config.portal },url.pathname);
+      const guard=async()=>{
+        const current=await service.permissions(context);
+        if(JSON.stringify(current)!==JSON.stringify(context.appAccess))throw new AppError(403,'ACCESS_CHANGED','Права изменены. Переоткройте приложение.');
+      };
       if (req.method === 'POST') {
         const origin = config.appUrl ? new URL(config.appUrl).origin : '';
         if (!origin || req.headers.origin !== origin || req.headers['x-requested-with'] !== 'yuktari-planner') throw new AppError(403, 'CSRF_REJECTED', 'Запрос должен быть отправлен из интерфейса приложения.');
@@ -52,7 +56,28 @@ export function createBitrixApi(config, dependencies = {}) {
       else if (req.method === 'GET' && url.pathname === '/api/bootstrap') result = await service.bootstrap(context,{refresh:url.searchParams.get('refresh')==='1'});
       else if (req.method === 'GET' && url.pathname === '/api/deals') result = await crm.searchDeals(url.searchParams.get('q'), context);
       else if (req.method === 'GET' && /^\/api\/deals\/[1-9]\d*$/.test(url.pathname)) result = await service.deal(url.pathname.split('/').at(-1), context);
-      else if (req.method === 'GET' && url.pathname === '/api/calendar') result = await service.calendar(url.searchParams.get('date'), url.searchParams.get('cursor'), context);
+      else if (req.method === 'GET' && url.pathname === '/api/calendar'){
+        const view=url.searchParams.get('view');
+        const summary=view==='map' || view==='sheet' && req.headers['x-planner-async']==='1';
+        result=await service.calendar(url.searchParams.get('date'),url.searchParams.get('cursor'),context,{summary,refresh:url.searchParams.get('refresh')==='1'});
+        const pending=result.deals.filter(d=>d.productsPending);
+        if(view==='sheet' && pending.length){
+          const key='products:'+createHash('sha256').update(JSON.stringify(pending.map(d=>[d.id,d.revision,d.currency]))).digest('hex');
+          try{
+            const job=jobs.start(req,key,async opts=>{
+              try{
+                await guard();
+                const data=await crm.calendarProducts(pending,{...context,...opts});
+                return {status:200,body:{success:true,data},guard};
+              }catch(error){return failure(error);}
+            },{deferred:true});
+            result.productsJob=job.body.jobId;
+          }catch(error){
+            if(error.code!=='READ_BUSY')throw error;
+            for(const deal of pending)Object.assign(deal,{productsPending:false,productsUnavailable:true,productsErrorCode:error.code});
+          }
+        }
+      }
       else if (req.method === 'GET' && /^\/api\/bookings\/pending\/[a-f0-9-]{36}$/i.test(url.pathname)) result = await service.pending(url.pathname.split('/').at(-1), context);
       else if (req.method === 'GET' && url.pathname === '/api/employees') {
         if (!service.canManage(context)) throw new AppError(403, 'MANAGER_REQUIRED', 'Выбор мастеров доступен назначенному менеджеру приложения.');
@@ -63,10 +88,7 @@ export function createBitrixApi(config, dependencies = {}) {
       else if (req.method === 'POST' && url.pathname === '/api/settings') result = await service.settings(await body(), context);
       else if (req.method === 'POST' && url.pathname === '/api/placement') { await body(); result = await service.placement(context); }
       else throw new AppError(404, 'NOT_FOUND', 'Маршрут API не найден.');
-      return {status:200,body:{success:true,data:result},guard:async()=>{
-        const current=await service.permissions(context);
-        if(JSON.stringify(current)!==JSON.stringify(context.appAccess))throw new AppError(403,'ACCESS_CHANGED','Права изменены. Переоткройте приложение.');
-      }};
+      return {status:200,body:{success:true,data:result},guard};
     } catch (error) {
       return failure(error);
     }

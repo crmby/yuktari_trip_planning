@@ -133,6 +133,42 @@ export function createCrm(call, { routeIblockId = '', referenceStore } = {}) {
     const [contact, products] = await Promise.all([contactRequest, includeProducts?getProducts(id,context):Promise.resolve({data:[]})]);
     return { deal, contact: contact.data, products: asArray(products.data), productsUnavailable:products.unavailable===true,productsErrorCode:products.errorCode || '', funnel };
   }
+  function productFields(products,currency){
+    return asArray(products).map(p=>({name:scalar(p.productName),price:Number(p.price)||0,quantity:Number(p.quantity)||1,currency:scalar(currency)}));
+  }
+  // A short-lived, per-session cache only for product rows. Deal and contact
+  // access is checked on every calendar read before consulting it.
+  const productCache=new Map();
+  const productKey=(deal,context)=>createHash('sha256').update(JSON.stringify([context.portal,context.id,context.authorization,deal.id,deal.revision,deal.currency])).digest('hex');
+  function rememberProducts(deal,context){
+    const key=productKey(deal,context);
+    productCache.delete(key);
+    if(deal.productsUnavailable)return;
+    productCache.set(key,{products:deal.products,expires:Date.now()+60_000});
+    if(productCache.size>1000)productCache.delete(productCache.keys().next().value);
+  }
+  function prepareProducts(deals,context,force){
+    for(const deal of deals){
+      const cached=productCache.get(productKey(deal,context));
+      if(!force && cached?.expires>Date.now())deal.products=cached.products;
+      else deal.productsPending=true;
+    }
+  }
+  async function calendarProducts(deals,context){
+    return mapConcurrent(deals,4,async deal=>{
+      const {id,currency}=deal;
+      try{
+        const result=await getProducts(id,context);
+        const fields={id,products:productFields(result.data,currency),productsUnavailable:Boolean(result.unavailable),productsErrorCode:result.errorCode || ''};
+        rememberProducts({...deal,...fields},context);
+        return fields;
+      }catch(error){
+        productCache.delete(productKey(deal,context));
+        if(context.signal?.aborted || error.status===401)throw error;
+        return {id,products:[],productsUnavailable:true,productsErrorCode:error.code || 'PRODUCTS_UNAVAILABLE'};
+      }
+    });
+  }
   function normalize(raw, meta, context) {
     const { deal, contact, products, funnel } = raw;
     const c = property => contact[meta.contact[property].key], d = property => deal[meta.deal[property].key];
@@ -145,14 +181,19 @@ export function createCrm(call, { routeIblockId = '', referenceStore } = {}) {
       phone: scalar(contact.phone), address: scalar(c('address')).split('|')[0].trim() || ['city','street','house'].map(key=>scalar(contact[meta.fallback?.[key]])).filter(Boolean).join(', '), addressValue:scalar(c('address')), apartment: scalar(c('apartment')),
       date: crmDate(d('date')), windowStart: crmTime(d('windowStart')), windowEnd: crmTime(d('windowEnd')),
       comment: scalar(d('comment')), installationDate: crmDate(c('installationDate')),
-      products: products.map(p => ({ name: scalar(p.productName), price: Number(p.price) || 0, quantity: Number(p.quantity) || 1, currency: scalar(deal.currency) })),
+      products:productFields(products,deal.currency),currency:scalar(deal.currency),
       productsUnavailable:raw.productsUnavailable===true,
       productsErrorCode:raw.productsErrorCode || '',
       revision: snapshotRevision(deal, contact, meta), url: `https://${context.portal}/crm/deal/details/${deal.id}/`,
       completion: scalar(deal.stageSemanticId) === 'S' ? 'Выполнен' : 'В работе',
     };
   }
-  async function getDeal(id, context, options) { const meta = await metadata(context); return normalize(await getRaw(id, context, meta,undefined,undefined,options), meta, context); }
+  async function getDeal(id, context, options) {
+    const meta=await metadata(context);
+    const deal=normalize(await getRaw(id,context,meta,undefined,undefined,options),meta,context);
+    if(options?.includeProducts!==false)rememberProducts(deal,context);
+    return deal;
+  }
   async function searchDeals(query, context) {
     const q=String(query || '').trim().slice(0,120),result=[];let after='';
     for(let page=0;page<100;page++) {
@@ -174,7 +215,23 @@ export function createCrm(call, { routeIblockId = '', referenceStore } = {}) {
     throw new AppError(422,'SEARCH_TOO_WIDE','Слишком много совпадений. Уточните название сделки.');
   }
 
-  async function getDealsByIds(values, context) {
+  async function loadPageContacts(rows,meta,context,cache){
+    const ids=[...new Set(rows.filter(row=>Object.hasOwn(row,meta.deal.date.key)).map(row=>String(row.contactId)).filter(id=>/^[1-9]\d{0,14}$/.test(id)))];
+    if(ids.length<2)return;
+    const select=['id','name','lastName','secondName','phone',...Object.values(meta.contact).map(f=>f.key),...Object.values(meta.fallback).filter(Boolean)];
+    const query=new URLSearchParams({filter:JSON.stringify({id:{$in:ids.map(Number)}}),select:[...new Set(select)].join(','),limit:String(ids.length),withTotal:'false'});
+    try{
+      const page=await api('/contacts?'+query,context);
+      if(incompletePage(page.meta))return;
+      for(const row of asArray(page.data)){
+        if(ids.includes(String(row.id)) && Object.hasOwn(row,meta.contact.address.key))cache.set('/contacts/'+row.id,{data:row});
+      }
+    }catch(error){
+      if(![400,403,404,422].includes(error.status) && error.code!=='UNKNOWN_FILTER_FIELD')throw error;
+      // Some portals only expose the per-contact method. It rechecks access.
+    }
+  }
+  async function getDealsByIds(values, context,{includeProducts=true}={}) {
     const ids = [...new Set(values.map(id => requireId(id, 'сделки')))];
     if (!ids.length) return { deals: [], unavailable: 0, routes: [] };
     if (ids.length > DEAL_PAGE_SIZE) throw new AppError(400, 'TOO_MANY_DEALS', 'За один запрос доступны 20 выездов.');
@@ -200,9 +257,10 @@ export function createCrm(call, { routeIblockId = '', referenceStore } = {}) {
       // Some portals reject list filters: still recheck access by exact IDs.
       rows=ids.map(id=>({id}));
     }
+    if(!includeProducts)await loadPageContacts(rows,meta,context,contactsCache);
     const loaded = await mapConcurrent(rows, 4, async row => {
       try{
-        const raw=await getRaw(row.id,context,meta,Object.hasOwn(row,meta.deal.date.key)?row:undefined,contactsCache);
+        const raw=await getRaw(row.id,context,meta,Object.hasOwn(row,meta.deal.date.key)?row:undefined,contactsCache,{includeProducts});
         return PLANNING_FUNNEL_IDS.includes(raw.funnel.id)?normalize(raw,meta,context):null;
       }catch(error){if([403,404,409].includes(error.status))return null;throw error;}
     });
@@ -273,5 +331,5 @@ export function createCrm(call, { routeIblockId = '', referenceStore } = {}) {
     const stageId=[...ids][0];
     return {expected:{stageId,assignedValue:value},fields:{stageId,[field.key]:(field.multiple===true || field.multiple==='Y' || field.isMultiple===true)?[value]:value}};
   }
-  return { assignment, metadata, getDeal, getRaw, normalize, searchDeals, getDealsByIds, employees, employeeDirectory, writeFields, write, api };
+  return { prepareProducts, calendarProducts, assignment, metadata, getDeal, getRaw, normalize, searchDeals, getDealsByIds, employees, employeeDirectory, writeFields, write, api };
 }

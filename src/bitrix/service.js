@@ -128,8 +128,9 @@ export function createPlanningService({ crm, store, managerIds = [], appUrl, wia
       confirmedOperationIds:saved.operations.filter(op=>op.dealId===item.id && op.userId===context.id && op.status==='done').map(op=>op.id),
       pendingOperation:pending ? {operationId:pending.id,dealId:pending.dealId,cancel:pending.cancel} : null };
   }
-  async function calendar(date, cursor, context) {
-    await wialon?.pull().catch(()=>{});
+  async function calendar(date, cursor, context,{summary=false,refresh=false}={}) {
+    // The sheet receives Wialon changes separately. Admission still checks live availability.
+    if(!summary)await wialon?.pull().catch(()=>{});
     if (!validDate(date) || (cursor && !/^\d{1,2}:[1-9]?\d{0,14}$/.test(cursor))) throw new AppError(400, 'INVALID_CALENDAR_QUERY', 'Некорректная дата или страница календаря.');
     let saved = await store.read();
     const after=Number(cursor?.split(':')[1] || 0);
@@ -138,10 +139,14 @@ export function createPlanningService({ crm, store, managerIds = [], appUrl, wia
     if(!selected.length)return {deals:[],bookings:[],next:null,unavailable:0,revision:saved.revision};
     // The local booking date is authoritative. CRM is read only for these IDs
     // and current access; changing a CRM service date never creates/moves a trip.
-    const {routes:routeOptions,...page}=await crm.getDealsByIds(selected.map(booking=>booking.dealId),context);
+    const ids=selected.map(booking=>booking.dealId);
+    // Reconciliation can send products to Wialon and always needs the complete deal.
+    const defer=summary && !saved.operations.some(op=>op.status!=='done' && ids.includes(op.dealId));
+    const {routes:routeOptions,...page}=await crm.getDealsByIds(ids,context,{includeProducts:!defer});
+    if(defer)crm.prepareProducts(page.deals,context,refresh);
     await rememberFunnels(page.deals);if(wialon?.enabled)saved=await store.read();
     const next=scheduled.length>DEAL_PAGE_SIZE?'0:'+selected.at(-1).dealId:null;
-    const confirmed=saved.operations.filter(op=>op.userId===context.id && op.status!=='done' && page.deals.some(deal=>deal.id===op.dealId && deal.contactId===op.contactId && matches(deal,op.draft,op.assignment)));
+    const confirmed=defer?[]:saved.operations.filter(op=>op.userId===context.id && op.status!=='done' && page.deals.some(deal=>deal.id===op.dealId && deal.contactId===op.contactId && matches(deal,op.draft,op.assignment)));
     if(confirmed.length)saved=await store.transaction(async(state,persist)=>{
       let changed=false;
       for(const row of confirmed){const op=state.operations.find(op=>op.id===row.id && op.status!=='done');if(!op)continue;op.status='done';const booking=state.bookings.find(b=>b.dealId===op.dealId);if(booking){booking.syncState='synced';if(op.cancel)booking.status='cancelled';}changed=true;}

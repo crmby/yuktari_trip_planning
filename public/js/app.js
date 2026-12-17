@@ -140,7 +140,10 @@ function showView(name) {
     if (button.dataset.view === name) button.setAttribute('aria-current', 'page'); else button.removeAttribute('aria-current');
   });
   if (name === 'sheet') { renderSheet(); if(live && !runtimeInfo.loading && !runtimeInfo.error && !calendarLoading)void loadLiveCalendar(); }
-  if (name === 'booking') {updateAvailability();void showAddressMap();}
+  if (name === 'booking') {
+    if(live && !contextId && !dealResults.length && !field('dealId').value && !runtimeInfo.loading && !runtimeInfo.error)void loadDealChoices($('#deal-search').value.trim());
+    updateAvailability();void showAddressMap();
+  }
   if (name === 'masters') renderMasters();
   if (name === 'schedule') renderSchedule();
   if(name==='access')void loadAccess();
@@ -165,7 +168,7 @@ function filteredBookings() {
   });
 }
 function masterNames(ids){return ids.map(id=>state.masters.find(m=>m.id===id)?.name || 'Сотрудник удален').join(', ');}
-function productsNotice(deal){return deal.productsUnavailable ? '<p class="inline-error" role="status">Услуги сделки №'+escape(deal.id)+' временно недоступны ('+escape(deal.productsErrorCode || 'BITRIX_TIMEOUT')+'). Повторите загрузку.</p>' : '';}
+function productsNotice(deal){return deal.productsPending ? '<span class="cell-detail">Загружаем услуги…</span>' : deal.productsUnavailable ? '<p class="inline-error" role="status">Услуги сделки №'+escape(deal.id)+' временно недоступны ('+escape(deal.productsErrorCode || 'BITRIX_TIMEOUT')+'). Повторите загрузку.</p>' : '';}
 function candidateSummary(b){
   if(masterIds(b).length)return '';
   if(wialonBlocked())return '<span class="conflict-text">'+escape(wialonMessage)+'</span>';
@@ -627,23 +630,44 @@ async function loadLiveDeal(id,{preserve=false}={}) {
   } catch (error) { notify(error.message, true); }
 }
 let calendarGeneration = 0;
-async function loadLiveCalendar(more = false) {
+let productQueue=Promise.resolve(), productDate='';
+function queueProducts(page,generation){
+  if(!page.productsJob)return;
+  productQueue=productQueue.catch(()=>{}).then(async()=>{
+    if(generation!==calendarGeneration)return;
+    const pending=page.deals.filter(d=>d.productsPending);
+    let products;
+    try{products=await api('/read-jobs/'+page.productsJob);}
+    catch(error){
+      products=pending.map(d=>({id:d.id,productsUnavailable:true,productsErrorCode:error.code || 'PRODUCTS_UNAVAILABLE'}));
+    }
+    for(const result of products){
+      const deal=pending.find(d=>d.id===result.id);
+      if(deal && state.deals.includes(deal))Object.assign(deal,result,{productsPending:false});
+    }
+    if(currentView==='sheet' && generation===calendarGeneration)renderSheet();
+  });
+}
+async function loadLiveCalendar(more = false,refresh=false) {
   if (!live || !canView('sheet') || runtimeInfo.loading || runtimeInfo.error || cancellingBookings.size) return;
   if (more && calendarLoading) return;
   const generation = ++calendarGeneration, date = $('#sheet-date').value;
   if (!validDate(date)) return;
+  if(productDate!==date || refresh){productQueue=Promise.resolve();productDate=date;}
+  if(!more)renderSheet();
   calendarLoading = true; $('#refresh-calendar').disabled = true;
   try {
     let cursor = more ? calendarCursor : null, first = true;
     for (let page = 0; page < 12; page++) {
-      const result = await api('/calendar?' + new URLSearchParams({ date, ...(cursor ? {cursor} : {}) }));
+      const result = await api('/calendar?' + new URLSearchParams({ date,view:'sheet',...(refresh?{refresh:'1'}:{}), ...(cursor ? {cursor} : {}) }));
       if (generation !== calendarGeneration) return;
       if (first && !more) state.bookings = state.bookings.filter(b => b.date !== date);
       first = false;
       state.deals=mergeRows(state.deals,result.deals,'id');
       void syncNextAssignment(result.bookings);
       state.bookings=mergeRows(state.bookings,result.bookings,'dealId');
-      state.revision = result.revision;
+      state.revision = Math.max(state.revision,result.revision);
+      queueProducts(result,generation);
       if(result.warning)notify(result.warning,true);
       cursor = result.next; calendarCursor = cursor;
       renderSheet();
@@ -756,7 +780,7 @@ $('#refresh-references').addEventListener('click',async()=>{
   }catch(error){notify(error.message,true);}
   finally{button.disabled=false;button.textContent='Подгрузить данные';}
 });
-$('#refresh-calendar').addEventListener('click', () => loadLiveCalendar());
+$('#refresh-calendar').addEventListener('click', () => loadLiveCalendar(false,true));
 $('#calendar-more').addEventListener('click', () => loadLiveCalendar(true));
 $('#sheet-date').addEventListener('change', () => { if (live) loadLiveCalendar(); });
 $('#reload-deal').addEventListener('click', () => { if (live) void loadLiveDeal(field('dealId').value,{preserve:true}); else renderDealInfo(); });
@@ -782,7 +806,7 @@ async function initializeRuntime() {
     $('#refresh-references').hidden = !live;
     $('#open-logistics').hidden=!live || !runtimeInfo.wialon?.enabled;
     if(runtimeInfo.wialon?.logisticsUrl)$('#open-logistics').href=runtimeInfo.wialon.logisticsUrl;
-    $('#refresh-calendar').hidden = true;
+    $('#refresh-calendar').hidden = !live;
 
     if (live) {
       $('.demo-rule').innerHTML = '<summary>Как считается доступность</summary><p>Работа целиком помещается в окно клиента и смену мастера. Шаг планирования — 30 минут, между выездами — 30 минут на дорогу. Итоговый резерв проверяется сервером при сохранении.</p>';
@@ -798,14 +822,14 @@ async function initializeRuntime() {
     wialonReady=false;wialonMessage='Проверяем занятость Wialon…';
     renderAll(); resetBooking();
     applyAccess();
-    if(!runtimeInfo.error && runtimeInfo.wialon?.enabled)await refreshWialon();
+    if(!runtimeInfo.error && runtimeInfo.wialon?.enabled)void refreshWialon();
     if (!runtimeInfo.error && contextId && live && canView('booking')) {
       $('#deal-search').readOnly = true; $('#booking-deal').disabled = true;
       await loadLiveDeal(contextId);
     } else if (!runtimeInfo.error && contextId && !live && state.deals.some(d => d.id === contextId)) {
       const booking = state.bookings.find(b => b.dealId === contextId);
       if (booking) editBooking(booking.id); else resetBooking('09:00',contextId);
-    } else if (!runtimeInfo.error && live) { if(canView('booking'))void loadDealChoices(''); if(canView('sheet'))await loadLiveCalendar(); }
+    }
     if(!runtimeInfo.error && canView(requestedView))showView(requestedView);
     if (runtimeInfo.error) {
       disableDataControls(true);

@@ -31,6 +31,10 @@ export function fixture() {
     if (entity==='timelines' && options.method==='POST'){writes.push({path,...options});return {success:true,data:{id:writes.length}};}
     if (entity==='placements') { writes.push({path,...options}); return {success:true,data:{}}; }
     if (entity==='deals' && related==='products') return {data:[{productName:'Услуга 1',price:35,quantity:2},{productName:'Услуга 2',price:15,quantity:1}]};
+    if(!id && entity==='contacts'){
+      const ids=JSON.parse(url.searchParams.get('filter')).id.$in;
+      return {data:structuredClone([...contacts.values()].filter(c=>ids.includes(Number(c.id))))};
+    }
     if (!id && entity==='deals') {
       const params=url.searchParams,filter=params.has('filter')?JSON.parse(params.get('filter')):{};
       if([...params.keys()].some(key=>key.startsWith('filter[')))throw new Error('Use one JSON filter with explicit field names');

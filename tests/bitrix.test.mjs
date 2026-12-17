@@ -913,3 +913,64 @@ test('если Wialon назначил мастера во время сохра
  assert.equal(f.writes.length,writes);
  assert.equal((await f.store.read()).bookings[0].assignmentSource,'wialon');
 });
+
+test('лист 20 выездов читает сделки и контакты двумя запросами, без ожидания Wialon и товаров',async t=>{
+ const f=await setup(t),draft=(await input(f)).draft,paths=[];
+ for(let i=0;i<20;i++){
+   const id=String(i+101),contactId=String(i+201);
+   f.deals.set(id,{...f.deals.get('101'),id,contactId});
+   f.contacts.set(contactId,{...f.contacts.get('201'),id:contactId});
+ }
+ await f.store.transaction(async(s,p)=>{s.bookings=[...f.deals.keys()].map(id=>({...draft,id:'b'+id,dealId:id,actualStart:'09:00',masterIds:[],status:'planned'}));await p(s);});
+ const crm=createCrm(async(path,options)=>{paths.push(path);return f.call(path,options);});
+ await crm.metadata(context);paths.length=0;
+ const service=createPlanningService({crm,store:f.store,wialon:{enabled:false,pull(){assert.fail('Лист не ждёт Wialon');},kick(){}}});
+ const page=await service.calendar('2026-11-25',null,context,{summary:true});
+ assert.equal(page.bookings.length,20);
+ assert.deepEqual(paths.map(p=>p.split('?')[0]),['/deals','/contacts']);
+ assert.ok(page.deals.every(d=>d.productsPending && d.address && d.phone));
+});
+test('быстрый лист перепроверяет пропущенный контакт и скрывает недоступную запись',async()=>{
+ const f=fixture(),crm=createCrm(async(path,opts)=>{
+   if(path==='/contacts/202')throw new AppError(403,'ACCESS_DENIED','Нет доступа');
+   const result=await f.call(path,opts);
+   if(path.startsWith('/contacts?'))result.data.pop();
+   return result;
+ });
+ const result=await crm.getDealsByIds(['101','102'],context,{includeProducts:false});
+ assert.deepEqual(result.deals.map(d=>d.id),['101']);
+ assert.equal(result.unavailable,1);
+});
+test('лист отдаёт строки до услуг, изолирует сессии и обновляет услуги по кнопке',async t=>{
+ const f=await setup(t);await f.service.save(await input(f),context);
+ let products=0;
+ const call=async(path,opt)=>{if(path.endsWith('/products'))products++;return f.call(path,opt);};
+ const server=createServer(createApp({mode:'bitrix',portal:context.portal,dataDir:f.directory,appUrl:'https://test.invalid'},{call,store:f.store}));
+ await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+ t.after(()=>new Promise(resolve=>{server.close(resolve);server.closeAllConnections();}));
+ const base='http://127.0.0.1:'+server.address().port+'/api/';
+ const headers={'x-vibe-authorization':context.authorization,'x-planner-async':'1'};
+ async function load(path,opts=headers){
+   for(let i=0;i<100;i++){
+     const response=await fetch(base+path,{headers:opts});
+     const payload=await response.json();
+     if(response.status!==202){assert.equal(response.status,200,JSON.stringify(payload.error));return payload.data;}
+     path='read-jobs/'+payload.jobId;
+     await new Promise(resolve=>setTimeout(resolve,5));
+   }
+   assert.fail('Истекло ожидание результата');
+ }
+ const path='calendar?date=2026-11-25&view=sheet';
+ const first=await load(path);
+ assert.equal(first.bookings.length,1);assert.equal(products,0);
+ const job='read-jobs/'+first.productsJob;
+ const other={...headers,'x-vibe-authorization':'Bearer vibe_session_different'};
+ assert.equal((await fetch(base+job,{headers:other})).status,404);
+ assert.equal((await load(job))[0].products.length,2);
+ assert.equal((await load(path)).deals[0].products.length,2);
+ assert.equal(products,1);
+ assert.ok((await load(path,other)).productsJob);
+ const refresh=await load(path+'&refresh=1');
+ await load('read-jobs/'+refresh.productsJob);assert.equal(products,2);
+ assert.equal((await load(path.replace('sheet','map'))).productsJob,undefined);
+});

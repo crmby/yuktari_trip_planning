@@ -92,7 +92,7 @@ try {
       runtime: 'node20', install: 'cd /opt/app && npm ci --omit=dev',
       start: 'cd /opt/app && node src/server.js', port: '3000', cleanDeploy: 'true',
       displayName: 'Планирование выездов', description: 'Планирование выездов сотрудников Юктари',
-      changelog: process.env.DEPLOY_CHANGELOG || 'При перечитывании сделки сохраняются данные формы. Добавлены резервные мастера в маршрутах, переключение выходных и управление доступом. Для выбранного мастера создаётся маршрут Wialon.',
+      changelog: process.env.DEPLOY_CHANGELOG || 'Добавлены отдельные резервы для физических и юридических лиц. При назначении мастера обновляются поле и этап сделки. Исправлена загрузка маршрутного листа.',
       env: JSON.stringify(runtimeEnv), dataDirs: JSON.stringify([dataDir]),
     })) form.set(name, value);
     if (catalogChoice !== undefined) form.set('showInBitrix24',String(catalogChoice));

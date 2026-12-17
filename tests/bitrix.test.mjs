@@ -57,7 +57,7 @@ test('ранее сохранённые записи со старым crm-ID о
  await f.store.transaction(async(state,persist)=>{state.bookings[0].id='crm-101';await persist(state);});
  f.deals.get('101')[f.dealKeys.date]='2026-11-27';const writes=f.writes.length;
  const assigned=await f.service.assignMaster('crm-101',{masterId:'m1',revision:(await f.store.read()).revision},context);
- assert.equal(assigned.booking.date,'2026-11-25');assert.equal((await f.service.calendar('2026-11-25',null,context)).bookings[0].id,'crm-101');assert.equal(f.writes.length,writes);
+ assert.equal(assigned.booking.date,'2026-11-25');assert.equal((await f.service.calendar('2026-11-25',null,context)).bookings[0].id,'crm-101');assert.equal(f.writes.length,writes+1);assert.deepEqual(f.writes.at(-1).body,{stageId:'UC_TEST',ufCrm1553179535:'8'});
 });
 
 test('страница двух выездов: один запрос карточек, один общий контакт, услуги только нужных сделок',async t=>{
@@ -215,7 +215,7 @@ test('2/7: сервер не пишет CRM без адреса, длитель�
 test('8/10/11: графики и маршруты дат сохраняются, пустой маршрут отклоняется без записи в контакт',async t=>{
  const f=await setup(t);let state=await f.store.read();
  let result=await f.service.settings({revision:state.revision,masters:[{...state.masters[0],reserve:true,directions:['82'],scheduleRules:[{mode:'2/2',startDate:'2026-11-25',start:'09:00',end:'18:00'}],routeOverrides:{'2026-11-25':['81'],'2026-11-26':['81']}}]},context);
- assert.equal(result.masters[0].reserve,true);assert.equal(result.masters[0].scheduleRules[0].mode,'2/2');
+ assert.deepEqual(result.masters[0].reserveGroups,['0','6']);assert.equal(result.masters[0].scheduleRules[0].mode,'2/2');
  let saved=await f.service.save(await input(f),context);assert.deepEqual(saved.booking.dayRouteMasterIds,['m1']);assert.deepEqual(saved.booking.masterIds,[]);
  const blank=await input(f,'102');blank.draft.route='';await assert.rejects(f.service.save(blank,context),{code:'INVALID_BOOKING'});
  assert.equal(f.contacts.get('202')[f.contactKeys.route],81);
@@ -300,7 +300,12 @@ test('1: ожидание не резервирует мастеров, назн
  let page=await f.service.calendar('2026-11-25',null,context);assert.deepEqual(page.bookings.find(b=>b.id===second.booking.id).candidateIds,['m2']);
  await assign(first.booking.id,'m2');await assign(second.booking.id,'m1');
  const unassigned=await assign(first.booking.id,'');assert.deepEqual(unassigned.booking.masterIds,[]);assert.deepEqual(unassigned.booking.candidateIds,['m2']);
- assert.equal(f.writes.length,4,'назначение и снятие не записывают CRM');
+ assert.equal(f.writes.length,8);
+ assert.equal(f.writes.at(-1).path,'/timelines');
+ assert.deepEqual(f.writes.at(-1).body,{entityType:'deal',entityId:101,comment:'Мастер '+f.masters[0].name+' снят с заявки'});
+ assert.deepEqual(f.writes.slice(4,7).map(w=>[w.path,w.body.ufCrm1553179535,w.body.stageId]),[
+  ['/deals/101','8','UC_TEST'],['/deals/101','9','UC_TEST'],['/deals/102','8','UC_TEST']
+ ]);
 });
 
 test('старые группы преобразуются в личные направления и воронки, история назначения сохраняется',async t=>{
@@ -779,4 +784,101 @@ test('Изменения выездов, других дней и направл
   await assert.rejects(edit({kind:'hours',dates,shift:{start:'08:00',end:'17:00'}}),{code:'STATE_CHANGED'});
   await assert.rejects(edit({kind:'routes',dates,routes:['82']}),{code:'STATE_CHANGED'});
   assert.deepEqual((await f.store.read()).masters[0].routeOverrides[dates[0]],['81']);
+});
+
+test('календарь обрабатывает лишний курсор и дочитывает пропуски с проверкой доступа',async()=>{
+ const f=fixture();
+ for(const kind of ['full','missing','partial','denied']){
+   const reads=[];
+   const crm=createCrm(async(path,options)=>{
+     if(/^\/deals\/\d+$/.test(path)){
+       reads.push(path);
+       if(kind==='denied')throw new AppError(403,'ACCESS_DENIED','Нет доступа');
+     }
+     const response=await f.call(path,options);
+     if(path.startsWith('/deals?')){
+       response.meta=kind==='partial'?{warnings:[{code:'PARTIAL'}]}:{hasMore:true};
+       if(kind!=='full')response.data.pop();
+     }
+     return response;
+   });
+   const page=await crm.getDealsByIds(['101','102'],context);
+   assert.equal(page.unavailable,kind==='denied'?1:0);
+   assert.deepEqual(page.deals.map(d=>d.id),kind==='denied'?['101']:['101','102']);
+   assert.equal(reads.length,kind==='full'?0:kind==='partial'?2:1);
+ }
+});
+for(const funnel of ['0','6','8','10'])test('назначение из формы по ID этапа воронки '+funnel,async t=>{
+ const f=await setup(t);
+ f.deals.get('101').categoryId=funnel;
+ const req={...await input(f),assignedMasterId:'m1'};
+ await f.service.save(req,context);
+ assert.equal(f.writes[1].body.stageId,(funnel==='0'?'':'C'+funnel+':')+'UC_TEST');
+ assert.equal(f.writes[1].body.ufCrm1553179535,'8');
+ await f.service.save(req,context);
+ assert.equal(f.writes.length,2);
+});
+test('нет единственного этапа — нет записи в CRM и бронирования',async t=>{
+ const f=await setup(t);
+ const crm=createCrm(async(path,opt)=>{
+   const response=await f.call(path,opt);
+   if(path.startsWith('/statuses?'))response.data.push({...response.data[0],statusId:'UC_SECOND'});
+   return response;
+ });
+ const service=createPlanningService({crm,store:f.store});
+ await assert.rejects(service.save({...await input(f),assignedMasterId:'m1'},context),{code:'STAGE_NOT_UNIQUE'});
+ assert.equal(f.writes.length,0);
+ assert.equal((await f.store.read()).bookings.length,0);
+});
+test('раздельный резерв сохраняется при настройке мастера',async t=>{
+ const f=await setup(t),state=await f.store.read();
+ await f.service.settings({revision:state.revision,masters:[{...state.masters[0],reserveGroups:['6']}]},context);
+ assert.deepEqual((await f.store.read()).masters[0].reserveGroups,['6']);
+});
+
+test('мастер в поле-списке записывается по ID варианта, неоднозначное ФИО отклоняется',async()=>{
+ const f=fixture(),meta=await f.crm.metadata(context),master=f.masters[0];
+ meta.masterField={key:'ufCrm1553179535',type:'enumeration',multiple:true,items:[{ID:'22',VALUE:master.name}]};
+ const result=await f.crm.assignment({funnel:'6'},master,meta,context);
+ assert.deepEqual(result.fields,{ufCrm1553179535:['22'],stageId:'C6:UC_TEST'});
+ meta.masterField.items.push({ID:'33',VALUE:master.name});
+ await assert.rejects(f.crm.assignment({funnel:'6'},master,meta,context),{code:'MASTER_OPTION_MISSING'});
+});
+test('отказ CRM не назначает мастера в маршрутном листе',async t=>{
+ const f=await setup(t),saved=await f.service.save(await input(f),context);
+ f.setFailure(true);
+ await assert.rejects(f.service.assignMaster(saved.booking.id,{masterId:'m1',revision:saved.revision},context));
+ assert.deepEqual((await f.store.read()).bookings[0].masterIds,[]);
+});
+
+test('ссылка контакта в карточке и маршрутном листе использует ID контакта и домен портала',async t=>{
+ const f=await setup(t);
+ const deal=await f.crm.getDeal('101',context);
+ assert.equal(deal.contactUrl,'https://example.bitrix24.by/crm/contact/details/201/');
+ const page=await f.crm.getDealsByIds(['101'],context);
+ assert.equal(page.deals[0].contactUrl,deal.contactUrl);
+});
+
+test('снятие в форме оставляет один комментарий в сделке при повторном подтверждении',async t=>{
+ const f=await setup(t);
+ await f.service.save({...await input(f),assignedMasterId:'m1'},context);
+ const request={...await input(f),assignedMasterId:''};
+ await f.service.save(request,context);
+ await f.service.save(request,context);
+ assert.equal(f.deals.get('101')[f.dealKeys.comment],'Позвонить перед приездом');
+ assert.deepEqual(f.writes.filter(w=>w.path==='/timelines').map(w=>w.body),[
+  {entityType:'deal',entityId:101,comment:'Мастер '+f.masters[0].name+' снят с заявки'}
+ ]);
+});
+test('потеря ответа таймлайна не отменяет снятие и не дублирует комментарий',async t=>{
+ const f=await setup(t);
+ const saved=await f.service.save({...await input(f),assignedMasterId:'m1'},context);
+ const api=f.crm.api;
+ f.crm.api=async(...args)=>{await api(...args);throw new Error('timeout');};
+ const remove=revision=>f.service.assignMaster(saved.booking.id,{masterId:'',revision},context);
+ const result=await remove(saved.revision);
+ assert.ok(result.booking.removalWarning);
+ assert.equal(result.booking.masterId,'');
+ await remove(result.revision);
+ assert.equal(f.writes.filter(w=>w.path==='/timelines').length,1);
 });

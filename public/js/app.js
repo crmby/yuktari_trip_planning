@@ -1,6 +1,6 @@
 import {addressPoint,setupMaps,locality} from './maps.js';
 import {setupSchedule} from './schedule.js';
-import { calendarBase, RESERVE_ROUTE, FUNNELS, ROUTES, STATUSES, DEMO_DATE, minutes, time, validDate, shiftFor, conflicts, findSlot, createDemoState, migrateDemoState, masterIds, routesFor,assignmentError,assignmentStatus,assignmentOptions,eligible } from './planner.js';
+import { calendarBase, reserveGroups, RESERVE_ROUTE, FUNNELS, ROUTES, STATUSES, DEMO_DATE, minutes, time, validDate, shiftFor, conflicts, findSlot, createDemoState, migrateDemoState, masterIds, routesFor,assignmentError,assignmentStatus,assignmentOptions,eligible } from './planner.js';
 
 import { api, runtime } from './bridge.js';
 import { createPicker } from './picker.js';
@@ -26,12 +26,32 @@ let formReassigning=false;
 const cancellingBookings=new Set();
 let wialonChecking=false,wialonReady=false,wialonMessage='Проверяем занятость Wialon…';
 const wialonBlocked=()=>live && runtimeInfo.wialon?.enabled && !wialonReady;
+const assignmentRetries=new Map();
+let syncingAssignment=false;
+async function syncNextAssignment(rows){
+  if(syncingAssignment)return;
+  const row=rows.find(item=>(item.crmAssignmentPending || item.removalPending) && !(assignmentRetries.get(item.id)>Date.now()));
+  if(!row)return;
+  syncingAssignment=true;
+  try{
+    const result=await api('/bookings/'+encodeURIComponent(row.id)+'/sync-assignment',{});
+    if(result.synced){
+      state.revision=Math.max(state.revision,result.revision);
+      assignmentRetries.delete(row.id);
+      if(result.warning)notify(result.warning,true);
+    }else assignmentRetries.set(row.id,Date.now()+60000);
+  }catch(error){
+    assignmentRetries.set(row.id,Date.now()+60000);
+    notify('Назначение Wialon ожидает записи в CRM. '+error.message,true);
+  }finally{syncingAssignment=false;}
+}
 async function refreshWialon(){
   if(!live || !runtimeInfo.wialon?.enabled || runtimeInfo.error || wialonChecking || !canView('booking') && !canView('sheet'))return;
   wialonChecking=true;
   try{
     const data=await api('/wialon/availability');
     if(data.revision>=state.revision){
+      void syncNextAssignment(data.assignments);
       state.reservations=data.reservations;state.revision=data.revision;
       for(const row of data.assignments){const booking=state.bookings.find(b=>b.id===row.id);if(booking)Object.assign(booking,row);}
     }
@@ -166,11 +186,11 @@ function bookingRow(b, index) {
   const errors = conflicts(b, state);
   return `<tr class="${b.special ? 'row-special ' : ''}${errors.length ? 'row-conflict ' : ''}${b.status === 'cancelled' ? 'row-cancelled' : ''}">
     <td class="slot-cell">${escape(b.position || 'Время не указано')}<span class="slot-index">№ ${index}</span></td><td>${escape(b.installationDate || '—')}</td>
-    <td><span class="cell-title">${escape(deal.client)}</span>${escape(b.city || deal.city)}<span class="cell-detail">${escape(routeLabel(b.route))}</span>${live ? `<a class="text-link cell-detail" href="${escape(deal.url)}" target="_blank" rel="noopener noreferrer">Сделка №${escape(deal.id)}</a>` : `<button class="text-link cell-detail" type="button" data-edit="${escape(b.id)}">Демо-сделка №${escape(deal.id)}</button>`}<span class="cell-detail">${escape(funnelLabel(deal))}</span></td>
+    <td><span class="cell-title">${contactLink(deal)}</span>${escape(b.city || deal.city)}<span class="cell-detail">${escape(routeLabel(b.route))}</span>${live ? `<a class="text-link cell-detail" href="${escape(deal.url)}" target="_blank" rel="noopener noreferrer">Сделка №${escape(deal.id)}</a>` : `<button class="text-link cell-detail" type="button" data-edit="${escape(b.id)}">Демо-сделка №${escape(deal.id)}</button>`}<span class="cell-detail">${escape(funnelLabel(deal))}</span></td>
     <td>${escape(b.address || 'Адрес не указан')}${b.apartment ? `<span class="cell-detail">Кв. / офис ${escape(b.apartment)}</span>` : ''}</td><td>${escape(deal.phone || '—')}</td>
     <td>${productsNotice(deal)}${deal.products.map(p => `<div class="cell-product">${escape(p.name)}<span class="cell-detail">${escape(p.quantity ?? 1)} × ${money(p.price, p.currency)}</span></div>`).join('')}<span class="cell-detail">Работа: ${b.duration} мин.</span></td>
     <td><span class="cell-window">${b.windowStart && b.windowEnd?escape(b.windowStart)+'–'+escape(b.windowEnd):'Окно приезда не указано'}</span><div class="cell-comment">${escape(b.comment || 'Без дополнительных пожеланий')}</div>${Number.isFinite(minutes(b.actualStart))?`<span class="cell-detail">${assignmentStatus(b)==='assigned'?'Резерв мастера':'Время выезда'}: ${escape(b.actualStart)}–${time(minutes(b.actualStart) + b.duration)}</span>`:''}</td>
-    <td><span class="cell-title">${escape(master?.name || 'Не назначен')}</span><span class="assignment-status ${assignmentStatus(b)}"><span class="status-dot" aria-hidden="true"></span>${assignmentStatus(b)==='assigned'?'Мастер назначен':'Ожидает назначения'}</span>${candidateSummary(b)}${b.wialon?`<span class="cell-detail ${['blocked','conflict','uncertain'].includes(b.wialon.status)?'conflict-text':''}">Wialon${b.wialon.orderId?' №'+escape(b.wialon.orderId):''}: ${escape(b.wialon.message || b.wialon.status)}</span>${b.wialon.warning?`<span class="cell-detail">⚠ Предупреждение: ${escape(b.wialon.warning)}</span>`:''}${runtimeInfo.canManage && ['blocked','conflict'].includes(b.wialon.status)?`<button class="text-link" type="button" data-wialon-retry="${escape(b.id)}">Повторить проверку Wialon</button>`:''}`:''}${errors.map(error => `<span class="conflict-text">${escape(error)}</span>`).join('')}</td>
+    <td><span class="cell-title">${escape(master?.name || 'Не назначен')}</span><span class="assignment-status ${assignmentStatus(b)}"><span class="status-dot" aria-hidden="true"></span>${assignmentStatus(b)==='assigned'?'Мастер назначен':'Ожидает назначения'}</span>${candidateSummary(b)}${b.removalWarning?`<span class="conflict-text">${escape(b.removalWarning)}</span>`:''}${b.wialon?`<span class="cell-detail ${['blocked','conflict','uncertain'].includes(b.wialon.status)?'conflict-text':''}">Wialon${b.wialon.orderId?' №'+escape(b.wialon.orderId):''}: ${escape(b.wialon.message || b.wialon.status)}</span>${b.wialon.warning?`<span class="cell-detail">⚠ Предупреждение: ${escape(b.wialon.warning)}</span>`:''}${runtimeInfo.canManage && ['blocked','conflict'].includes(b.wialon.status)?`<button class="text-link" type="button" data-wialon-retry="${escape(b.id)}">Повторить проверку Wialon</button>`:''}`:''}${errors.map(error => `<span class="conflict-text">${escape(error)}</span>`).join('')}</td>
     <td><div class="row-actions">${b.status!=='cancelled'?`<button class="button small" type="button" data-assign="${escape(b.id)}">${masterIds(b).length?'Переназначить мастера':'Назначить мастера'}</button><button class="button small danger" type="button" data-cancel="${escape(b.id)}">Отменить выезд</button>`:'Отменён'}</div></td></tr>`;
 }
 function renderSheet() {
@@ -206,10 +226,15 @@ function draftFromForm() {
   const data = Object.fromEntries(new FormData(form));
   return { city: '', region: '', district: '', lat: '', lon: '', ...data, dealId: field('dealId').value, duration: Number(data.duration), position: field('position').value || '09:00', special: false, status: state.bookings.find(b => b.id === editingBooking)?.status === 'done' ? 'done' : 'planned' };
 }
+function contactLink(deal){
+  const name=escape(deal.client || 'Контакт №'+deal.contactId);
+  if(!live || !deal.contactUrl)return name;
+  return '<a class="text-link" href="'+escape(deal.contactUrl)+'" target="_blank" rel="noopener noreferrer" title="Открыть контакт в Битрикс24">'+name+'</a>';
+}
 function renderDealInfo() {
   const deal = state.deals.find(d => d.id === field('dealId').value);
   field('address').readOnly=false;
-  $('#deal-info').innerHTML = deal ? `<p><strong>${escape(deal.client)}</strong> · ${escape(deal.phone || '')}</p><p class="muted">${escape(funnelLabel(deal))}</p>${productsNotice(deal)}<ul class="product-list">${deal.products.map(p => `<li><span>${escape(p.name)} × ${escape(p.quantity ?? 1)}</span><span>${money(p.price, p.currency)}</span></li>`).join('')}</ul>` : '';
+  $('#deal-info').innerHTML = deal ? `<p><strong>${contactLink(deal)}</strong> · ${escape(deal.phone || '')}</p><p class="muted">${escape(funnelLabel(deal))}</p>${productsNotice(deal)}<ul class="product-list">${deal.products.map(p => `<li><span>${escape(p.name)} × ${escape(p.quantity ?? 1)}</span><span>${money(p.price, p.currency)}</span></li>`).join('')}</ul>` : '';
 }
 function updateAvailability() {
   if(wialonBlocked()){
@@ -259,7 +284,7 @@ $('#assign-form').addEventListener('submit',async event=>{
   if(masterId){const issue=assignmentError(masterId,b,state);if(issue)throw new Error(issue);}
   if(live){const result=await api('/bookings/'+encodeURIComponent(b.id)+'/assign',{masterId,revision:state.revision});state.bookings=state.bookings.map(b=>b.id===result.booking.id?result.booking:b);state.revision=result.revision;}
   else if(!await commit(next=>{const booking=next.bookings.find(row=>row.id===b.id);booking.masterIds=masterId?[masterId]:[];booking.masterId=masterId;booking.manualAssignment=Boolean(masterId);const result=masterId?{}:findSlot({...booking,windowStart:booking.actualStart,windowEnd:time(minutes(booking.actualStart)+booking.duration)},next,booking.id);booking.candidateIds=result.masterIds || [];booking.dayRouteMasterIds=result.dayRouteMasterIds || [];booking.settingsMasterIds=result.settingsMasterIds || [];},masterId?'Мастер назначен.':'Назначение снято.'))return;
-  $('#assign-dialog').close();renderAll();notify(masterId?'Мастер назначен.':'Назначение снято. Ожидает назначения.');if(live)await loadLiveCalendar();
+  $('#assign-dialog').close();renderAll();const warning=state.bookings.find(item=>item.id===b.id)?.removalWarning;notify(warning || (masterId?'Мастер назначен.':'Назначение снято. Ожидает назначения.'),Boolean(warning));if(live)await loadLiveCalendar();
  }catch(error){notify(error.message,true);}
 });
 async function cancelFromSheet(id){
@@ -324,12 +349,18 @@ function renderMasters() {
   $('#masters-grid').innerHTML=state.masters.filter(m=>!m.deletedAt).map(m=>'<article class="panel master-card"><h3>'+escape(m.name)+'</h3><p>'+(m.active?'Активен':'Неактивен')+(m.source==='manual'?' · Добавлен вручную':'')+'</p><p>'+routesFor(m,state).map(routeLabel).map(escape).join(', ')+'</p><p>Воронки: '+(m.funnels || []).map(id=>funnelOptions().find(f=>f.id===id)?.name || id).map(escape).join(', ')+'</p><p>'+state.bookings.filter(b=>masterIds(b).includes(m.id)&&b.status!=='cancelled').length+' назначенных выездов</p><button class="button small" type="button" data-master="'+escape(m.id)+'">Редактировать</button><button class="button small" type="button" data-schedule="'+escape(m.id)+'">График</button><button class="button small danger" type="button" data-master-delete="'+escape(m.id)+'">Удалить</button></article>').join('') || '<p class="empty-message">Мастеров пока нет.</p>';
   if(live && !runtimeInfo.canManage)document.querySelectorAll('#masters-grid [data-master],#masters-grid [data-master-delete]').forEach(button=>button.hidden=true);
   document.querySelectorAll('#masters-grid [data-schedule]').forEach(button=>button.hidden=!canView('schedule'));
-  $('#reserve-masters').innerHTML=state.masters.filter(m=>!m.deletedAt).map(m=>'<label class="check"><input type="checkbox" value="'+escape(m.id)+'" '+(m.reserve?'checked':'')+' '+(live&&!runtimeInfo.canManage?'disabled':'')+'>'+escape(m.name)+'</label>').join('');
+  $('#reserve-masters').innerHTML=[['0','Физические лица'],['6','Юридические лица']].map(([group,label])=>
+    '<fieldset><legend>'+label+'</legend>'+state.masters.filter(m=>!m.deletedAt).map(m=>
+      '<label class="check"><input type="checkbox" data-group="'+group+'" value="'+escape(m.id)+'" '+(reserveGroups(m).includes(group)?'checked':'')+' '+(live&&!runtimeInfo.canManage?'disabled':'')+'>'+escape(m.name)+'</label>').join('')+'</fieldset>').join('');
   $('#save-reserve').hidden=live&&!runtimeInfo.canManage;
 }
 $('#save-reserve').addEventListener('click',async()=>{
- const ids=[...document.querySelectorAll('#reserve-masters input:checked')].map(el=>el.value);
- await commit(next=>next.masters.forEach(m=>{if(!m.deletedAt)m.reserve=ids.includes(m.id);}), 'Резервные мастера сохранены.');
+ const selected=[...document.querySelectorAll('#reserve-masters input:checked')];
+ await commit(next=>next.masters.forEach(m=>{
+   if(m.deletedAt)return;
+   m.reserveGroups=selected.filter(el=>el.value===m.id).map(el=>el.dataset.group);
+   delete m.reserve;
+ }), 'Резервные мастера сохранены.');
 });
 function syncMasterChecks(){
   for(const [id,name] of [['master-all-directions','directions'],['master-all-funnels','funnels']]){
@@ -343,10 +374,14 @@ let bookingSaving=false;
 let accessEntries=[],accessRevision=0,accessLoading=false,accessReady=false;
 const removedAccess=new Map();
 const sectionLabels={sheet:'Маршрутный лист',booking:'Запись из сделки',schedule:'Графики',masters:'Мастера'};
+function accessHelp(admin){
+  return admin ? 'Если снять галочку, роль сменится на «Мастер» и доступ к настройкам отключится после сохранения.'
+    : 'Доступны отмеченные разделы. Настройки доступны администратору приложения.';
+}
 function renderAccess(){
   $('#access-list').innerHTML=accessEntries.length ? accessEntries.map(row=>{
     const name=escape(row.name || 'Сотрудник №'+row.userId),admin=row.role==='admin';
-    return '<article class="access-row" data-access-user="'+escape(row.userId)+'"><div><h3>'+name+'</h3><button type="button" class="button danger small" data-remove-access>Удалить из прав</button></div><label>Роль<select aria-label="Роль — '+name+'" data-access-role><option value="admin" '+(admin?'selected':'')+'>Админ</option><option value="master" '+(!admin?'selected':'')+'>Мастер</option></select></label><fieldset><legend>Доступные разделы</legend><div class="access-sections">'+Object.entries(sectionLabels).map(([id,label])=>'<label class="check"><input type="checkbox" value="'+id+'" '+(admin || row.sections.includes(id)?'checked':'')+' '+(admin?'disabled':'')+'>'+label+'</label>').join('')+'</div><p class="field-help" data-access-help>'+(admin?'Все разделы и настройки приложения.':'Настройки доступны администратору приложения.')+'</p></fieldset></article>';
+    return '<article class="access-row" data-access-user="'+escape(row.userId)+'"><div><h3>'+name+'</h3><button type="button" class="button danger small" data-remove-access>Удалить из прав</button></div><label>Роль<select aria-label="Роль — '+name+'" data-access-role><option value="admin" '+(admin?'selected':'')+'>Админ</option><option value="master" '+(!admin?'selected':'')+'>Мастер</option></select></label><fieldset><legend>Доступные разделы</legend><div class="access-sections">'+Object.entries(sectionLabels).map(([id,label])=>'<label class="check"><input type="checkbox" value="'+id+'" '+(admin || row.sections.includes(id)?'checked':'')+'>'+label+'</label>').join('')+'</div><p class="field-help" data-access-help>'+accessHelp(admin)+'</p></fieldset></article>';
   }).join('') : '<p class="muted">Добавьте сотрудника Битрикс24, чтобы настроить его права.</p>';
   $('#save-access').disabled=accessLoading || !accessReady;
 }
@@ -364,15 +399,17 @@ $('#access-list').addEventListener('change',event=>{
   if(!entry || accessLoading)return;
   if(event.target.matches('input[type="checkbox"]')){
     entry.sections=[...row.querySelectorAll('input:checked')].map(box=>box.value);
-    return;
-  }
-  if(!event.target.matches('[data-access-role]'))return;
-  entry.role=event.target.value;
+    if(entry.role!=='admin' || event.target.checked)return;
+    entry.role='master';
+    row.querySelector('[data-access-role]').value=entry.role;
+  }else if(event.target.matches('[data-access-role]')){
+    entry.role=event.target.value;
+  }else return;
   const admin=entry.role==='admin';
   row.querySelectorAll('input[type="checkbox"]').forEach(box=>{
-    box.disabled=admin;box.checked=admin || entry.sections.includes(box.value);
+    box.checked=admin || entry.sections.includes(box.value);
   });
-  row.querySelector('[data-access-help]').textContent=admin?'Все разделы и настройки приложения.':'Настройки доступны администратору приложения.';
+  row.querySelector('[data-access-help]').textContent=accessHelp(admin);
 });
 $('#access-list').addEventListener('click',event=>{
   if(!event.target.closest('[data-remove-access]') || accessLoading || !accessReady)return;
@@ -580,6 +617,7 @@ async function loadLiveCalendar(more = false) {
       if (first && !more) state.bookings = state.bookings.filter(b => b.date !== date);
       first = false;
       state.deals=mergeRows(state.deals,result.deals,'id');
+      void syncNextAssignment(result.bookings);
       state.bookings=mergeRows(state.bookings,result.bookings,'dealId');
       state.revision = result.revision;
       if(result.warning)notify(result.warning,true);
@@ -614,7 +652,7 @@ async function commitLive(change,message) {
       updateAvailability();
       const result = await api('/bookings', pendingSync);
       mergeDeal(result); pendingSync = null;
-      renderAll(); notify('Выезд сохранён.');tripUpdates?.postMessage('changed');
+      renderAll(); notify(result.booking?.removalWarning || 'Выезд сохранён.',Boolean(result.booking?.removalWarning));tripUpdates?.postMessage('changed');
     } else {
       const result = await api('/settings', { revision: state.revision, masters: next.masters.filter(m=>!m.deletedAt) });
       Object.assign(state, result); renderAll(); notify(message || 'Настройки сохранены на сервере приложения.');

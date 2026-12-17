@@ -16,13 +16,19 @@ export function fixture() {
     const url = new URL(path,'https://test.invalid'), parts=url.pathname.split('/').filter(Boolean), [entity,id,related]=parts;
     if (path==='/me') return {success:true,data:{portal:context.portal,type:'oauth_app',currentUser:{bitrixUserId:7}}};
     if (path==='/users/me') return {success:true,data:{id:7,name:'Менеджер',active:true,isAdmin:true}};
-    if (path==='/deals/fields') return {data:schema(dealKeys)};
+    if (path==='/deals/fields') return {data:schema({...dealKeys,master:'ufCrm1553179535'})};
+    if (entity==='statuses'){
+      const entityId=url.searchParams.get('filter[entityId]');
+      const funnel=entityId.split('_')[2] || '0';
+      return {data:[{id:789,entityId,statusId:(funnel==='0'?'':'C'+funnel+':')+'UC_TEST',name:({'0':'Распределены на мастеров','8':'Распределена на мастеров'})[funnel] || 'передана мастеру'}]};
+    }
     if (path==='/contacts/fields') return {data:schema({...contactKeys,...ADDRESS_FALLBACK_FIELDS})};
     if (path==='/userfields/contacts') return {data:[{fieldName:ROUTE_DIRECTORY_FIELD,settings:{IBLOCK_ID:55},multiple:'N'}]};
     if (path.startsWith('/categories/2?')) return {data:FUNNELS.map((name,i)=>({id:[6,0,8,10][i],name}))};
     if (entity==='lists' && related==='type') return {data:{iblockTypeId:'lists'}};
     if (entity==='lists') return url.searchParams.get('start')==='0' ? {data:[{ID:'81',NAME:'Тестовый маршрут'}],meta:{next:50}} : {data:[{ID:'82',NAME:'Другой маршрут'}],meta:{}};
     if (entity==='users') return {data:id?{id:Number(id),lastName:'Сотрудник',name:'Иван',active:true}:[{id:8,lastName:'Сотрудник',name:'Иван',active:true}]};
+    if (entity==='timelines' && options.method==='POST'){writes.push({path,...options});return {success:true,data:{id:writes.length}};}
     if (entity==='placements') { writes.push({path,...options}); return {success:true,data:{}}; }
     if (entity==='deals' && related==='products') return {data:[{productName:'Услуга 1',price:35,quantity:2},{productName:'Услуга 2',price:15,quantity:1}]};
     if (!id && entity==='deals') {

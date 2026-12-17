@@ -40,6 +40,7 @@ export function createBitrixApi(config, dependencies = {}) {
       }
       let result;
       if(req.method==='GET' && url.pathname==='/api/wialon/availability')result=await wialon.availability();
+      else if(req.method==='POST' && /^\/api\/bookings\/[a-zA-Z0-9-]{1,80}\/sync-assignment$/.test(url.pathname)){await body();result=await service.syncAssignment(url.pathname.split('/')[3],context);}
       else if(req.method==='GET' && url.pathname==='/api/wialon/units')result=await wialon.listUnits();
       else if(req.method==='POST' && /^\/api\/wialon\/bookings\/[a-zA-Z0-9-]{1,80}\/retry$/.test(url.pathname)){await body();result=await wialon.retry(url.pathname.split('/')[4]);}
       else if(req.method==='POST' && /^\/api\/masters\/[a-zA-Z0-9-]{1,80}\/calendar$/.test(url.pathname))result=await service.updateCalendar(url.pathname.split('/')[3],await body(),context);
@@ -75,7 +76,7 @@ export function createBitrixApi(config, dependencies = {}) {
       if (req.method === 'GET' && url.pathname === '/api/runtime') return send(res,200,{mode:'bitrix',version});
       let result;
       if (req.method === 'GET' && /^\/api\/read-jobs\/[a-f0-9-]{36}$/.test(url.pathname)) result=jobs.poll(req,url.pathname.split('/').at(-1));
-      else if(req.method==='POST' && req.headers['x-planner-async']==='1' && (['/api/bookings','/api/bookings/reconcile','/api/settings','/api/access'].includes(url.pathname) || /^\/api\/wialon\/bookings\/[a-zA-Z0-9-]{1,80}\/retry$/.test(url.pathname) || /^\/api\/masters\/[a-zA-Z0-9-]{1,80}\/(delete|calendar)$/.test(url.pathname) || /^\/api\/bookings\/[a-zA-Z0-9-]{1,80}\/(assign|cancel)$/.test(url.pathname))){
+      else if(req.method==='POST' && req.headers['x-planner-async']==='1' && (['/api/bookings','/api/bookings/reconcile','/api/settings','/api/access'].includes(url.pathname) || /^\/api\/wialon\/bookings\/[a-zA-Z0-9-]{1,80}\/retry$/.test(url.pathname) || /^\/api\/masters\/[a-zA-Z0-9-]{1,80}\/(delete|calendar)$/.test(url.pathname) || /^\/api\/bookings\/[a-zA-Z0-9-]{1,80}\/(assign|cancel|sync-assignment)$/.test(url.pathname))){
         const origin=config.appUrl ? new URL(config.appUrl).origin : '';
         if(!origin || req.headers.origin!==origin || req.headers['x-requested-with']!=='yuktari-planner')throw new AppError(403,'CSRF_REJECTED','Запрос должен быть отправлен из интерфейса приложения.');
         const input=await readBody(req),key='POST:'+url.pathname+':'+createHash('sha256').update(JSON.stringify(input)).digest('hex');

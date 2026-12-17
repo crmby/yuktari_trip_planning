@@ -64,10 +64,16 @@ export function migrateMaster(master,groups=[],funnelIds=['6','0','8','10']) {
 }
 export const masterIds = booking => Array.isArray(booking.masterIds) ? booking.masterIds : booking.masterId ? [booking.masterId] : [];
 export function routesFor(master) { return master.directions || []; }
+export function reserveGroups(master) {
+  return master.reserveGroups ?? (master.reserve===true ? ["0","6"] : []);
+}
 export function eligible(master,draft,deal) {
   if(!master.active || master.deletedAt)return false;
-  if(usesReserve(draft.route))return master.reserve===true;
   const funnel=deal?.funnel ?? draft.funnel;
+  if(usesReserve(draft.route)) {
+    const groups=reserveGroups(master);
+    return ["0","6"].includes(String(funnel)) ? groups.includes(String(funnel)) : groups.length>0;
+  }
   return routesOnDate(master,draft.date).includes(draft.route) && funnel!==undefined && funnel!==null && (master.funnels || []).map(String).includes(String(funnel));
 }
 function blocks(state, masterId, date, ignoreId) {

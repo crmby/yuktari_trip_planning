@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { AppError, requireId } from './errors.js';
-import { calendarBase, workingHours, addressPoint, findSlot, validateDraft, minutes, time, validDate, masterIds, migrateMaster,assignmentError } from '../../public/js/planner.js';
+import { calendarBase, reserveGroups, workingHours, addressPoint, findSlot, validateDraft, minutes, time, validDate, masterIds, migrateMaster,assignmentError } from '../../public/js/planner.js';
 import { accessFor,accessRows,replaceAccess,requireSection,requireAdmin,MASTER_SECTIONS } from './access.js';
-import { DEAL_PAGE_SIZE } from './crm.js';
+import { assignmentMatches, DEAL_PAGE_SIZE } from './crm.js';
 
 const crmProperties = ['address', 'apartment', 'date', 'windowStart', 'windowEnd', 'comment', 'installationDate'];
 const properties = [...crmProperties, 'route', 'duration'];
@@ -16,7 +16,8 @@ function cleanDraft(input) {
   draft.position = Number.isFinite(minutes(draft.windowStart)) ? time(Math.max(540, Math.min(1050, Math.floor(minutes(draft.windowStart) / 30) * 30))) : '09:00';
   return draft;
 }
-function matches(deal, draft) {
+function matches(deal, draft, expected) {
+  if(!assignmentMatches(deal,expected))return false;
   if(draft.address && !deal.addressValue && draft.date)return false;
   if(draft.date && draft.lat && draft.lon){
     const point=addressPoint(deal.addressValue);
@@ -37,6 +38,7 @@ function recordFromDeal(deal, old) {
     masterIds:masterIds(old),
     candidateIds:old?.candidateIds || [],dayRouteMasterIds:old?.dayRouteMasterIds || [],settingsMasterIds:old?.settingsMasterIds || [],
     manualAssignment:old?.manualAssignment===true,
+    removalWarning:old.removalWarning,removalPending:Boolean(old.removedMasters?.length && old.syncState!=='pending'),
     assignmentSource:old.assignmentSource || '',wialon:old.wialon,
     status: old?.status === 'cancelled' ? 'cancelled' : deal.completion === 'Выполнен' ? 'done' : 'planned',
     syncState: old?.syncState || 'synced', special: false, city: '', region: '', district: '', lat: '', lon: '',
@@ -56,6 +58,26 @@ export function createPlanningService({ crm, store, managerIds = [], appUrl, wia
   const canManage = context => context.isAdmin || context.appAccess?.role==='admin';
   const permissions=async context=>accessFor(context,await store.read());
   const planningState=state=>wialon?.enabled===false?{...state,reservations:[]}:state;
+  async function postRemovals(state,booking,persist,context){
+    if(!booking?.removedMasters?.length || booking.syncState==='pending')return;
+    while(booking.removedMasters.length){
+      const id=booking.removedMasters.shift();
+      const name=state.masters.find(m=>m.id===id)?.name || '№'+id;
+      // A timeout may happen after Bitrix has already published the comment.
+      // Claim the event durably before POST so another poll cannot duplicate it.
+      booking.removalWarning='Снятие мастера сохранено. Проверьте комментарий в таймлайне сделки.';
+      await persist(state);
+      try{
+        await crm.api('/timelines',context,{method:'POST',body:{
+          entityType:'deal',entityId:Number(requireId(booking.dealId)),comment:'Мастер '+name+' снят с заявки'
+        }});
+        delete booking.removalWarning;
+      }catch{
+        return;
+      }
+    }
+    await persist(state);
+  }
   async function rememberFunnels(deals){
     if(!wialon?.enabled)return;
     const byId=new Map(deals.map(deal=>[deal.id,String(deal.funnel)]));
@@ -75,7 +97,7 @@ export function createPlanningService({ crm, store, managerIds = [], appUrl, wia
     else if(path==='/api/access' || path==='/api/settings' || path==='/api/employees' || path==='/api/placement' || path.startsWith('/api/masters/'))requireAdmin(access);
     else if(path.endsWith('/cancel'))requireSection(access,'sheet');
     else if(path==='/api/calendar')requireSection(access,'sheet');
-    else if(path==='/api/bookings' || path.endsWith('/assign'))requireSection(access,'sheet','booking');
+    else if(path==='/api/bookings' || path.endsWith('/assign') || path.endsWith('/sync-assignment'))requireSection(access,'sheet','booking');
     else requireSection(access,'booking');
     return {...context,appAccess:access};
   }
@@ -94,7 +116,7 @@ export function createPlanningService({ crm, store, managerIds = [], appUrl, wia
     await wialon?.pull().catch(()=>{}); // CRM remains readable; writes still require a fresh Wialon read.
     const item = await crm.getDeal(id, context);await rememberFunnels([item]);let saved = await store.read();
     const operations = saved.operations.filter(op=>op.dealId===item.id && op.userId===context.id && op.status!=='done');
-    const confirmed=operations.filter(op=>item.contactId===op.contactId && matches(item,op.draft));
+    const confirmed=operations.filter(op=>item.contactId===op.contactId && matches(item,op.draft,op.assignment));
     if(confirmed.length)saved=await store.transaction(async(state,persist)=>{
       for(const old of confirmed){const op=state.operations.find(o=>o.id===old.id);if(op)op.status='done';const b=state.bookings.find(b=>b.dealId===item.id);if(b){b.syncState='synced';if(old.cancel)b.status='cancelled';wialon?.capture(state,b,item);}}
       await persist(state);return state;
@@ -119,7 +141,7 @@ export function createPlanningService({ crm, store, managerIds = [], appUrl, wia
     const {routes:routeOptions,...page}=await crm.getDealsByIds(selected.map(booking=>booking.dealId),context);
     await rememberFunnels(page.deals);if(wialon?.enabled)saved=await store.read();
     const next=scheduled.length>DEAL_PAGE_SIZE?'0:'+selected.at(-1).dealId:null;
-    const confirmed=saved.operations.filter(op=>op.userId===context.id && op.status!=='done' && page.deals.some(deal=>deal.id===op.dealId && deal.contactId===op.contactId && matches(deal,op.draft)));
+    const confirmed=saved.operations.filter(op=>op.userId===context.id && op.status!=='done' && page.deals.some(deal=>deal.id===op.dealId && deal.contactId===op.contactId && matches(deal,op.draft,op.assignment)));
     if(confirmed.length)saved=await store.transaction(async(state,persist)=>{
       let changed=false;
       for(const row of confirmed){const op=state.operations.find(op=>op.id===row.id && op.status!=='done');if(!op)continue;op.status='done';const booking=state.bookings.find(b=>b.dealId===op.dealId);if(booking){booking.syncState='synced';if(op.cancel)booking.status='cancelled';}changed=true;}
@@ -141,9 +163,10 @@ export function createPlanningService({ crm, store, managerIds = [], appUrl, wia
         const active=state.bookings.find(b=>b.dealId===previous.dealId);
         if(previous.bookingId && active?.id!==previous.bookingId || !previous.bookingId && state.retiredBookings?.some(b=>b.dealId===previous.dealId))throw new AppError(409,'OPERATION_SUPERSEDED','Операция относится к предыдущему выезду. Откройте актуальную запись.');
         const current = await crm.getDeal(previous.dealId, context);
-        if (current.contactId === previous.contactId && matches(current, previous.draft)) {
+        if (current.contactId === previous.contactId && matches(current, previous.draft,previous.assignment)) {
           const booking = state.bookings.find(b => b.dealId === previous.dealId);
           if (booking) { booking.syncState = 'synced'; if (previous.cancel) booking.status = 'cancelled';wialon?.capture(state,booking,current); } previous.status = 'done'; await persist(state);
+          await postRemovals(state,booking,persist,context);
           return { deal: current, booking: recordFromDeal(current, booking), revision: state.revision };
         }
         throw new AppError(409, 'CRM_RECONCILIATION_REQUIRED', 'Предыдущее сохранение выполнено не полностью. Проверьте контакт и сделку в CRM; автоматическая повторная запись остановлена.');
@@ -166,14 +189,20 @@ export function createPlanningService({ crm, store, managerIds = [], appUrl, wia
       if (slot.error) throw new AppError(409, 'NO_CAPACITY', slot.error);
       const assigned=cancelling?masterIds(old || {}):selected;
       if(!cancelling)for(const id of assigned){const issue=assignmentError(id,{...draft,actualStart:slot.actualStart},planning,old?.id);if(issue)throw new AppError(409,'MASTER_UNAVAILABLE',issue);}
+      const changedMaster=assigned[0] && (newLifecycle || old?.masterId!==assigned[0] || old?.crmAssignmentPending);
+      const change=!cancelling && changedMaster ? await crm.assignment(current,state.masters.find(m=>m.id===assigned[0]),meta,context) : null;
       const booking = { ...draft, ...slot,manualAssignment:!cancelling && (input.assignedMasterId!==undefined ? Boolean(input.assignedMasterId) : old?.manualAssignment===true && old?.status!=='cancelled'),candidateIds:cancelling?old?.candidateIds || []:slot.masterIds,masterIds:assigned,masterId:assigned[0] || '', id: newLifecycle?randomUUID():old?.id || randomUUID(), syncState: 'pending', updatedBy: context.id };
+      if(old && !newLifecycle){
+        if(old.removedMasters?.length)booking.removedMasters=[...old.removedMasters];
+        if(!cancelling && old.masterId && !assigned.length)(booking.removedMasters ||= []).push(old.masterId);
+      }
       if(newLifecycle){
         state.retiredBookings ||= [];state.retiredBookings.push({...old,status:'cancelled',retiredAt:new Date().toISOString(),replacedBy:booking.id});
         wialon?.retire(state,old);
       }
       state.bookings = state.bookings.filter(b => b.dealId !== draft.dealId); state.bookings.push(booking);
       const writeDraft = cancelling ? { ...draft, date: '', windowStart: '', windowEnd: '' } : draft;
-      const operation = { id: operationId,bookingId:booking.id, userId: context.id, dealId: draft.dealId, contactId: current.contactId, draft: writeDraft, cancel: cancelling, status: 'pending', at: new Date().toISOString() };
+      const operation = { assignment:change?.expected,id: operationId,bookingId:booking.id, userId: context.id, dealId: draft.dealId, contactId: current.contactId, draft: writeDraft, cancel: cancelling, status: 'pending', at: new Date().toISOString() };
       state.operations.push(operation); state.operations = state.operations.filter(op => op.status !== 'done').concat(state.operations.filter(op => op.status === 'done').slice(-100));
       await persist(state); // Reserve durably before any CRM write; unresolved writes keep the reservation.
       try {
@@ -183,15 +212,17 @@ export function createPlanningService({ crm, store, managerIds = [], appUrl, wia
         const addressValue=unchanged && current.addressValue ? current.addressValue : writeDraft.address+point;
         const fields = crm.writeFields({...writeDraft,address:addressValue}, meta);
         if (cancelling) { fields.contact = {}; fields.deal = Object.fromEntries(['date', 'windowStart', 'windowEnd'].map(key => [meta.deal[key].key, fields.deal[meta.deal[key].key]])); }
-        // Only supplied UF fields are patched: no stages, products or Wialon calls.
+        if(change)Object.assign(fields.deal,change.fields);
         await crm.write(draft.dealId, current.contactId, fields, context);
         const actual = await crm.getDeal(draft.dealId, context);
-        if (actual.contactId !== current.contactId || !matches(actual, writeDraft)) throw new AppError(502, 'CRM_READBACK_MISMATCH', 'CRM не подтвердила все сохранённые значения. Проверьте результат в сделке и контакте.');
+        if (actual.contactId !== current.contactId || !matches(actual, writeDraft, operation.assignment)) throw new AppError(502, 'CRM_READBACK_MISMATCH', 'CRM не подтвердила все сохранённые значения. Проверьте результат в сделке и контакте.');
         booking.syncState = 'synced'; if (cancelling) booking.status = 'cancelled'; operation.status = 'done';
         wialon?.invalidate(state);
         wialon?.capture(state,booking,actual);
         state.audit.push({ at: new Date().toISOString(), userId: context.id,userName:context.name || '', action: cancelling?'booking.cancelled':'booking.saved', dealId: draft.dealId, masterIds:assigned, operationId });
-        await persist(state); return { deal: actual, booking: recordFromDeal(actual, booking), revision: state.revision };
+        await persist(state);
+        await postRemovals(state,booking,persist,context);
+        return { deal: actual, booking: recordFromDeal(actual, booking), revision: state.revision };
       } catch (error) {
         operation.status = 'uncertain'; await persist(state);
         throw new AppError(502, 'CRM_SYNC_UNCERTAIN', 'Подтверждение сохранения задерживается. Выезд зарезервирован; приложение автоматически проверит результат.');
@@ -210,6 +241,9 @@ export function createPlanningService({ crm, store, managerIds = [], appUrl, wia
       for (const inputMaster of input.masters) {
         const existing = state.masters.find(m => m.id === inputMaster.id);
         if(existing?.deletedAt)throw new AppError(409,'MASTER_DELETED','Мастер удалён. Обновите список мастеров.');
+        if(inputMaster.reserveGroups!==undefined && (!Array.isArray(inputMaster.reserveGroups) || inputMaster.reserveGroups.some(id=>!['0','6'].includes(id)))){
+          throw new AppError(400,'INVALID_RESERVE','Проверьте списки резервных мастеров.');
+        }
         const source=inputMaster.source || 'bitrix',manual=source==='manual';
         if(manual && !existing)throw new AppError(400,'BITRIX_EMPLOYEE_REQUIRED','Добавить мастера можно только из сотрудников Битрикс24.');
         if(!['bitrix','manual'].includes(source))throw new AppError(400,'INVALID_MASTER_SOURCE','Выберите способ добавления мастера.');
@@ -242,7 +276,7 @@ export function createPlanningService({ crm, store, managerIds = [], appUrl, wia
         const scheduleRules=inputMaster.scheduleRules || [],routeOverrides=inputMaster.routeOverrides || {};
         if(!Array.isArray(scheduleRules) || scheduleRules.length>100 || scheduleRules.some(r=>!r || !validDate(r.startDate) || !['5/2','2/2'].includes(r.mode) || !validateShift(r)) || new Set(scheduleRules.map(r=>r.startDate)).size!==scheduleRules.length)throw new AppError(400,'INVALID_SCHEDULE','Проверьте режим, дату активации и время графика.');
         if(!routeOverrides || Array.isArray(routeOverrides) || typeof routeOverrides!=='object' || Object.keys(routeOverrides).length>3660 || Object.entries(routeOverrides).some(([date,ids])=>!validDate(date) || !Array.isArray(ids) || ids.some(id=>!meta.routes.some(r=>r.id===id))))throw new AppError(400,'INVALID_DAY_ROUTES','Проверьте даты и направления в календаре.');
-        masters.push({ id: existing?.id || randomUUID(), source,bitrixUserId: userId, name, active: inputMaster.active === true,reserve:inputMaster.reserve===true,scheduleRules:scheduleRules.map(r=>({mode:r.mode,startDate:r.startDate,start:r.start,end:r.end})),routeOverrides:Object.fromEntries(Object.entries(routeOverrides).map(([date,ids])=>[date,[...new Set(ids)]])), funnels:[...new Set(funnels)], directions: [...new Set(directions)], wialon: String(inputMaster.wialon || '').slice(0, 100), week, exceptions });
+        masters.push({ id: existing?.id || randomUUID(), source,bitrixUserId: userId, name, active: inputMaster.active === true,reserveGroups:["0","6"].filter(group=>reserveGroups(inputMaster).includes(group)),scheduleRules:scheduleRules.map(r=>({mode:r.mode,startDate:r.startDate,start:r.start,end:r.end})),routeOverrides:Object.fromEntries(Object.entries(routeOverrides).map(([date,ids])=>[date,[...new Set(ids)]])), funnels:[...new Set(funnels)], directions: [...new Set(directions)], wialon: String(inputMaster.wialon || '').slice(0, 100), week, exceptions });
       }
       const employees=masters.filter(m=>m.bitrixUserId);
       if(wialon?.enabled){
@@ -302,6 +336,42 @@ export function createPlanningService({ crm, store, managerIds = [], appUrl, wia
       return {master,revision:state.revision};
     });
   }
+  async function writeAssignment(current,master,meta,context){
+    const change=await crm.assignment(current,master,meta,context);
+    if(assignmentMatches(current,change.expected))return;
+    try{
+      await crm.write(current.id,current.contactId,{contact:{},deal:change.fields},context);
+    }catch(error){
+      if(error.code!=='CRM_WRITE_UNCERTAIN')throw error;
+    }
+    const actual=await crm.getDeal(current.id,context,{includeProducts:false});
+    if(!assignmentMatches(actual,change.expected))throw new AppError(409,'ASSIGNMENT_NOT_CONFIRMED','CRM не подтвердила мастера и этап. Проверьте сделку.');
+  }
+
+  async function syncAssignment(id,context){
+    requireSection(await permissions(context),'sheet','booking');
+    const meta=await crm.metadata(context);
+    return store.transaction(async(state,persist)=>{
+      requireSection(accessFor(context,state),'sheet','booking');
+      const booking=state.bookings.find(b=>b.id===id);
+      if(booking?.removedMasters?.length && booking.syncState!=='pending'){
+        await crm.getDeal(booking.dealId,context,{includeProducts:false});
+        await postRemovals(state,booking,persist,context);
+        return {synced:true,revision:state.revision,warning:booking.removalWarning};
+      }
+      if(!booking?.crmAssignmentPending || booking.status==='cancelled' || booking.syncState==='pending' ||
+        booking.assignmentSource!=='wialon' || !booking.masterId)return {synced:false};
+      const current=await crm.getDeal(booking.dealId,context,{includeProducts:false});
+      const issue=assignmentError(booking.masterId,{...booking,funnel:current.funnel},planningState(state),booking.id);
+      if(issue)throw new AppError(409,'MASTER_UNAVAILABLE',issue);
+      await writeAssignment(current,state.masters.find(m=>m.id===booking.masterId),meta,context);
+      delete booking.crmAssignmentPending;
+      state.audit.push({at:new Date().toISOString(),userId:context.id,action:'booking.crm-assigned',dealId:booking.dealId,masterId:booking.masterId});
+      await persist(state);
+      return {synced:true,revision:state.revision};
+    });
+  }
+
   async function assignMaster(id,input,context){
     requireSection(await permissions(context),'sheet','booking');
     await wialon?.pull();
@@ -316,10 +386,16 @@ export function createPlanningService({ crm, store, managerIds = [], appUrl, wia
       booking.funnel=String(current.funnel);
       await wialon?.refreshState(state,persist);
       if(masterId){const issue=assignmentError(masterId,booking,planningState(state));if(issue)throw new AppError(409,'MASTER_UNAVAILABLE',issue);}
+      if(masterId && (booking.masterId!==masterId || booking.crmAssignmentPending)){
+        await writeAssignment(current,state.masters.find(m=>m.id===masterId),meta,context);
+      }
+      delete booking.crmAssignmentPending;
+      if(!masterId && booking.masterId)(booking.removedMasters ||= []).push(booking.masterId);
       booking.masterIds=masterId?[masterId]:[];booking.masterId=masterId;booking.manualAssignment=Boolean(masterId);booking.assignmentSource='application';
       wialon?.capture(state,booking,current);wialon?.invalidate(state);
       Object.assign(booking,recalculateCandidates(booking,current,{...planningState(state),routeOptions:meta.routes}));
       state.audit.push({at:new Date().toISOString(),userId:context.id,userName:context.name || '',action:'booking.assigned',dealId:booking.dealId,masterId});await persist(state);
+      await postRemovals(state,booking,persist,context);
       return {booking,revision:state.revision};
     });wialon?.kick();return result;
   }
@@ -378,10 +454,11 @@ export function createPlanningService({ crm, store, managerIds = [], appUrl, wia
       const active=state.bookings.find(b=>b.dealId===operation.dealId);
       if(operation.bookingId && active?.id!==operation.bookingId || !operation.bookingId && state.retiredBookings?.some(b=>b.dealId===operation.dealId))throw new AppError(409,'OPERATION_SUPERSEDED','Операция относится к предыдущему выезду. Откройте актуальную запись.');
       const current = await crm.getDeal(operation.dealId, context);
-      if (current.contactId !== operation.contactId || !matches(current, operation.draft)) throw new AppError(409, 'CRM_RECONCILIATION_REQUIRED', 'CRM пока не подтверждает все значения. Проверьте контакт и сделку; резерв сохранён.');
+      if (current.contactId !== operation.contactId || !matches(current, operation.draft,operation.assignment)) throw new AppError(409, 'CRM_RECONCILIATION_REQUIRED', 'CRM пока не подтверждает все значения. Проверьте контакт и сделку; резерв сохранён.');
       const booking = state.bookings.find(b => b.dealId === operation.dealId);
       if (booking) { booking.syncState = 'synced'; if (operation.cancel) booking.status = 'cancelled'; }
       operation.status = 'done';if(booking)wialon?.capture(state,booking,current); await persist(state);
+      await postRemovals(state,booking,persist,context);
       return { deal: current, booking: recordFromDeal(current, booking), revision: state.revision };
     });
     wialon?.kick();return result;
@@ -393,5 +470,5 @@ export function createPlanningService({ crm, store, managerIds = [], appUrl, wia
     if(current.contactId!==operation.contactId)throw new AppError(409,'CRM_CHANGED','Контакт сделки изменён. Загрузите актуальные данные.');
     return { draft:operation.draft, cancel:operation.cancel };
   }
-  return { permissions, authorize,accessList,saveAccess,updateCalendar,deleteMaster,assignMaster,cancelBooking, bootstrap, deal, calendar, save, reconcile, pending, settings, placement, canManage };
+  return { permissions, authorize,accessList,saveAccess,updateCalendar,deleteMaster,assignMaster,syncAssignment,cancelBooking, bootstrap, deal, calendar, save, reconcile, pending, settings, placement, canManage };
 }

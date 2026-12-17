@@ -5,8 +5,22 @@ export class WialonError extends Error {
   constructor(code, message) { super(message); this.code = code; }
 }
 
-export function createWialonClient({ apiUrl, importUrl, token, fetchImpl = fetch, readOnly = false }) {
+function accessDenied(service,params,reason){
+  if(service==='token/login'){
+    const hint=reason==='USER_DISABLED'?'Пользователь Wialon отключён. Обратитесь к администратору Wialon.'
+      :'Проверьте активность пользователя, дату начала действия токена и ограничения входа по серверу или IP.';
+    return 'Wialon отклонил вход по токену (код 7, token/login). '+hint;
+  }
+  if(service==='core/search_item'){
+    const target=params.flags===524289?'заявок ресурса':'ресурса';
+    return 'Wialon запретил чтение '+target+' (код 7, core/search_item). Проверьте WIALON_RESOURCE_ID и права пользователя токена на ресурс и заявки Logistics.';
+  }
+  return 'Wialon запретил операцию '+service+' (код 7). Проверьте права пользователя и токена.';
+}
+
+export function createWialonClient({ apiUrl, importUrl, token, fetchImpl = fetch, readOnly = false, clock = Date.now }) {
   let session = '', loggingIn, subscribedSession = '';
+  let deniedLogin;
   async function send(service, params, sid) {
     const body = new URLSearchParams({ svc: service, params: JSON.stringify(params), ...(sid ? { sid } : {}) });
     let response;
@@ -19,15 +33,21 @@ export function createWialonClient({ apiUrl, importUrl, token, fetchImpl = fetch
     if (!response.ok) throw new WialonError('WIALON_HTTP_'+response.status, 'Wialon вернул ошибку HTTP.');
     let value;
     try { value = await response.json(); } catch { throw new WialonError('WIALON_INVALID_RESPONSE', 'Не удалось прочитать ответ Wialon.'); }
+    if(value?.error===7)throw new WialonError('WIALON_7',accessDenied(service,params,value.reason));
     if (Number.isInteger(value?.error) && value.error !== 0) throw new WialonError('WIALON_'+value.error, 'Wialon отклонил запрос. Код: '+value.error+'.');
     return value;
   }
   async function login() {
     if (session) return session;
+    if (deniedLogin && clock()<deniedLogin.retryAt)throw deniedLogin.error;
     if (!token) throw new WialonError('WIALON_TOKEN_REQUIRED', 'Добавьте WIALON_TOKEN в окружение сервера.');
     loggingIn ||= send('token/login', { token, fl: 1 }).then(value => {
       if (!/^[a-zA-Z0-9_-]+$/.test(value?.eid || '')) throw new WialonError('WIALON_LOGIN_FAILED', 'Wialon не подтвердил сессию.');
-      session = value.eid; return session;
+      deniedLogin=null; session = value.eid; return session;
+    }).catch(error=>{
+      // All clients and the background worker share this login attempt.
+      if(error.code==='WIALON_7')deniedLogin={error,retryAt:clock()+60_000};
+      throw error;
     }).finally(() => { loggingIn = null; });
     return loggingIn;
   }

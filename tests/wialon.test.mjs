@@ -194,7 +194,22 @@ test('Wialon: назначение резервирует мастера до с
   Object.assign(f.remote[0],{u:101,s:1,p:{...f.remote[0].p,r:{id:5,vt:unixTime('2026-11-25','09:00')}}});
   await f.integration.pull();s=await f.store.read();assert.deepEqual(s.bookings[0].masterIds,['m1']);assert.equal(s.bookings[0].assignmentSource,'wialon');assert.ok(assignmentError('m1',booking('b2'),s));assert.equal(assignmentError('m2',booking('b2'),s),null);
   assert.ok(s.audit.some(a=>a.userId==='system:wialon' && a.action==='booking.wialon-assigned'));
+  assert.equal(s.bookings[0].crmAssignmentPending,true);
+  const crm=fixture(),service=createPlanningService({crm:crm.crm,store:f.store,wialon:f.integration});
+  crm.setLostReply(true);
+  await assert.rejects(service.syncAssignment(s.bookings[0].id,context));
+  assert.equal((await f.store.read()).bookings[0].crmAssignmentPending,true);
+  crm.setLostReply(false);
+  assert.equal((await service.syncAssignment(s.bookings[0].id,context)).synced,true);
+  assert.equal((await service.syncAssignment(s.bookings[0].id,context)).synced,false);
+  assert.deepEqual(crm.writes.map(w=>w.body),[{stageId:'UC_TEST',ufCrm1553179535:'101'}]);
   f.remote[0].u=0;f.remote[0].s=0;f.remote[0].p.r=null;await f.integration.pull();s=await f.store.read();assert.deepEqual(s.bookings[0].masterIds,[]);assert.equal(assignmentError('m1',booking('b2'),s),null);
+  assert.equal((await f.integration.availability()).assignments[0].removalPending,true);
+  await service.syncAssignment(s.bookings[0].id,context);
+  await service.syncAssignment(s.bookings[0].id,context);
+  assert.deepEqual(crm.writes.filter(w=>w.path==='/timelines').map(w=>w.body),[
+    {entityType:'deal',entityId:101,comment:'Мастер Тестовый мастер m1 снят с заявки'}
+  ]);
 });
 test('Wialon: конфликт маршрута не назначает мастера, но внешняя бронь уже исключает его для другой заявки',async t=>{
   const f=await setup(t);await f.integration.flush();
@@ -418,4 +433,31 @@ test('Ранее отправленная заявка с выбранным о�
   await f.integration.pull();await f.integration.flush();await f.integration.pull();
   assert.equal(f.remote[0].uid,oldUid);assert.equal(f.remote[0].u,102);assert.ok(f.remote[0].p.r?.id);
   assert.equal(f.calls.filter(v=>v==='order/route_update').length,1);
+});
+
+test('Отказ при входе Wialon ограничивает повторы и не раскрывает ответ сервера',async()=>{
+  let now=0,logins=0;
+  const client=createWialonClient({...config,clock:()=>now,fetchImpl:async(url,{body})=>{
+    if(new URLSearchParams(body).get('svc')==='token/login'){
+      logins++;
+      return Response.json(logins===1?{error:7,reason:'secret'}:{eid:'fake-id'});
+    }
+    return Response.json({item:{id:12345,orders:{}}});
+  }});
+  for(const read of [()=>client.orders('12345'),()=>client.units(),()=>client.events('12345')]){
+    await assert.rejects(read(),e=>e.code==='WIALON_7' && e.message.includes('token/login') && !e.message.includes('secret'));
+  }
+  assert.equal(logins,1);
+  now=60_001;
+  assert.deepEqual(await client.orders('12345'),[]);
+  assert.equal(logins,2);
+});
+test('Отличаем недоступный ресурс Wialon от отключённого пользователя',async()=>{
+  for(const disabled of [true,false]){
+    const client=createWialonClient({...config,fetchImpl:async(url,{body})=>{
+      const login=new URLSearchParams(body).get('svc')==='token/login';
+      return Response.json(login&&!disabled?{eid:'fake-id'}:{error:7,reason:disabled?'USER_DISABLED':''});
+    }});
+    await assert.rejects(client.orders('12345'),disabled?/Пользователь Wialon отключён/:/core\/search_item/);
+  }
 });

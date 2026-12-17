@@ -63,3 +63,14 @@ test('Резерв выбирается явно, доступны только 
   assert.deepEqual(candidates(draft,state).map(m=>m.id),['other-day']);
   assert.match(findSlot({...draft,route:''},state).error,/маршрут/);
 });
+
+test('резерв 0 и 6 разделён, остальные воронки объединяют без дублей, выходной исключён',()=>{
+ const {state,draft,deal}=setup();draft.route='reserve';
+ for(const m of state.masters)m.reserveGroups=({legal:['6'],physical:['0'],daily:['0','6'],off:['0','6']})[m.id] || [];
+ for(const funnel of [0,6,8,10]){
+   draft.funnel=deal.funnel=funnel;
+   const expected=funnel===0?['daily','physical']:funnel===6?['daily','legal']:['daily','legal','physical'];
+   assert.deepEqual(findSlot(draft,state).masterIds,expected);
+   assert.deepEqual(candidates(draft,state).map(m=>m.id).sort(),expected);
+ }
+});

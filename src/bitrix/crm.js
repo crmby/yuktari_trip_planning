@@ -7,6 +7,19 @@ import { mapConcurrent } from './concurrency.js';
 const asArray = value => Array.isArray(value) ? value : [];
 const scalar = value => value === null || value === undefined || value === false ? '' : Array.isArray(value) ? value.length === 1 ? String(value[0]) : value.length ? value.join(', ') : '' : typeof value === 'object' ? '' : String(value);
 export const DEAL_PAGE_SIZE = 20;
+const masterCode='UF_CRM_1553179535';
+const assignmentStages={
+  0:'Распределены на мастеров', 6:'Передана мастеру',
+  8:'Распределена на мастеров', 10:'Передана мастеру',
+};
+function incompletePage(meta){
+  const sample=meta?.pageErrorSample;
+  return Boolean(Array.isArray(sample)?sample.length:sample) || meta?.warnings?.some(w=>/TRUNCATED|PARTIAL/.test(w.code));
+}
+const label=value=>scalar(value).trim().replace(/\s+/g,' ').toLowerCase();
+export function assignmentMatches(deal,expected){
+  return !expected || (deal.stageId===expected.stageId && deal.assignedValue===expected.assignedValue);
+}
 export function crmDate(value) {
   if (/^\d{4}-\d{2}-\d{2}$/.test(value || '')) return value;
   const date = new Date(value);
@@ -67,7 +80,7 @@ export function createCrm(call, { routeIblockId = '', referenceStore } = {}) {
     }
     throw new AppError(502, 'CATEGORIES_INCOMPLETE', 'Не удалось полностью загрузить воронки Битрикс24.');
   }
-  async function metadata(context,{refresh=false}={}) { return cached(context,'metadata-v3',refresh,async()=>{
+  async function metadata(context,{refresh=false}={}) { return cached(context,'metadata-v4',refresh,async()=>{
     const [deal, contact, fields, categories] = await Promise.all([
       api('/deals/fields', context), api('/contacts/fields', context), api('/userfields/contacts', context), categoriesFor(context),
     ]);
@@ -91,7 +104,9 @@ export function createCrm(call, { routeIblockId = '', referenceStore } = {}) {
     if (!routes.length) throw new AppError(503, 'ROUTES_EMPTY', 'В инфоблоке маршрутов нет доступных активных элементов.');
     const all = asArray(categories.data).map(category => ({ id: String(category.id ?? category.ID), name: scalar(category.name ?? category.NAME) }));
     const funnels = PLANNING_FUNNEL_IDS.map(id=>all.find(f=>f.id===id)).filter(Boolean);
-    const value = { ...mapping, routes, funnels, iblockId, iblockType };
+    const key=Object.keys(deal.data.fields).find(k=>normalizeField(k)===normalizeField(masterCode));
+    const masterField=key ? {...deal.data.fields[key],key} : null;
+    const value = { ...mapping, routes, funnels, iblockId, iblockType, masterField };
     return value;
   }); }
   async function getProducts(id,context){
@@ -123,6 +138,8 @@ export function createCrm(call, { routeIblockId = '', referenceStore } = {}) {
     const c = property => contact[meta.contact[property].key], d = property => deal[meta.deal[property].key];
     return {
       id: requireId(deal.id), title: scalar(deal.title), contactId: requireId(contact.id), funnel: funnel.id, funnelName: funnel.name,
+      contactUrl:'https://'+context.portal+'/crm/contact/details/'+requireId(contact.id)+'/',
+      stageId:scalar(deal.stageId), assignedValue:scalar(deal[meta.masterField?.key]),
       type: Number(deal.companyId) > 0 ? 'company' : 'individual',
       client: [contact.lastName, contact.name, contact.secondName].filter(Boolean).join(' ') || scalar(deal.title),
       phone: scalar(contact.phone), address: scalar(c('address')).split('|')[0].trim() || ['city','street','house'].map(key=>scalar(contact[meta.fallback?.[key]])).filter(Boolean).join(', '), addressValue:scalar(c('address')), apartment: scalar(c('apartment')),
@@ -165,13 +182,19 @@ export function createCrm(call, { routeIblockId = '', referenceStore } = {}) {
     const query = new URLSearchParams({
       filter: JSON.stringify({ id: { $in: ids.map(Number) }, categoryId: { $in: PLANNING_FUNNEL_IDS.map(Number) } }),
       limit: String(DEAL_PAGE_SIZE), 'order[id]': 'asc', withTotal: 'false',
-      select: ['id', 'title', 'categoryId', 'contactId', 'companyId', 'currency', 'stageSemanticId', ...Object.values(meta.deal).map(field => field.key)].join(','),
+      select: ['id', 'title', 'categoryId', 'contactId', 'companyId', 'currency', 'stageSemanticId', 'stageId', meta.masterField?.key, ...Object.values(meta.deal).map(field => field.key)].filter(Boolean).join(','),
     });
     let rows;
     try{
       const page=await api('/deals?'+query,context,{operationLabel:'calendar'});
-      if(page.meta?.hasMore || page.meta?.pageErrorSample || page.meta?.warnings?.some(w=>/TRUNCATED|PARTIAL/.test(w.code)))throw new AppError(502,'CALENDAR_PARTIAL','Битрикс24 вернул неполную страницу выездов. Повторите загрузку.');
-      rows=asArray(page.data).filter(deal=>ids.includes(String(deal.id)) && PLANNING_FUNNEL_IDS.includes(String(deal.categoryId ?? 0)));
+      // A full page may advertise a cursor even when every requested ID is present.
+      const partial=incompletePage(page.meta);
+      const found=new Map(asArray(page.data).map(row=>[String(row.id),row]));
+      rows=ids.flatMap(id=>{
+        const row=found.get(id);
+        if(row && !partial)return PLANNING_FUNNEL_IDS.includes(String(row.categoryId ?? 0))?[row]:[];
+        return partial || page.meta?.hasMore ? [{id}] : [];
+      });
     }catch(error){
       if(error.code!=='UNKNOWN_FILTER_FIELD')throw error;
       // Some portals reject list filters: still recheck access by exact IDs.
@@ -222,5 +245,33 @@ export function createCrm(call, { routeIblockId = '', referenceStore } = {}) {
     if (Object.keys(fields.contact).length) await api(`/contacts/${requireId(contactId)}`, context, { method: 'PATCH', body: fields.contact });
     if (Object.keys(fields.deal).length) await api(`/deals/${requireId(id)}`, context, { method: 'PATCH', body: fields.deal });
   }
-  return { metadata, getDeal, getRaw, normalize, searchDeals, getDealsByIds, employees, employeeDirectory, writeFields, write, api };
+  async function assignment(deal,master,meta,context){
+    const field=meta.masterField;
+    if(!field || field.readonly || field.isReadOnly)throw new AppError(409,'MASTER_FIELD_MISSING','Проверьте доступ к полю мастера '+masterCode+'.');
+    let value=requireId(master?.bitrixUserId,'сотрудника Битрикс24');
+    if(['enumeration','list'].includes(field.type) || asArray(field.items).length){
+      const options=asArray(field.items).filter(item=>label(item.VALUE ?? item.value)===label(master.name));
+      if(options.length!==1)throw new AppError(409,'MASTER_OPTION_MISSING','В списке мастеров сделки нет однозначного совпадения по ФИО.');
+      value=requireId(options[0].ID ?? options[0].id,'варианта поля мастера');
+    }
+    const funnel=String(deal.funnel),name=assignmentStages[funnel];
+    if(!name)throw new AppError(409,'UNKNOWN_FUNNEL','Для воронки не задан этап назначения.');
+    const entity=funnel==='0'?'DEAL_STAGE':'DEAL_STAGE_'+funnel;
+    const ids=new Set();
+    for(let offset=0;offset<1000;offset+=50){
+      const page=await api('/statuses?'+new URLSearchParams({'filter[entityId]':entity,limit:'50',offset:String(offset)}),context);
+      if(incompletePage(page.meta))throw new AppError(502,'STAGES_PARTIAL','Справочник этапов получен не полностью.');
+      for(const row of asArray(page.data)){
+        const id=scalar(row.statusId ?? row.STATUS_ID);
+        if((row.entityId ?? row.ENTITY_ID ?? entity)!==entity || label(row.name ?? row.NAME)!==label(name))continue;
+        if(id && (funnel==='0'?!/^C\d+:/.test(id):id.startsWith('C'+funnel+':')))ids.add(id);
+      }
+      if(!page.meta?.hasMore)break;
+      if(offset===950)throw new AppError(502,'STAGES_PARTIAL','Не удалось получить все этапы воронки.');
+    }
+    if(ids.size!==1)throw new AppError(409,'STAGE_NOT_UNIQUE','Проверьте название и уникальность этапа «'+name+'» в воронке №'+funnel+'.');
+    const stageId=[...ids][0];
+    return {expected:{stageId,assignedValue:value},fields:{stageId,[field.key]:(field.multiple===true || field.multiple==='Y' || field.isMultiple===true)?[value]:value}};
+  }
+  return { assignment, metadata, getDeal, getRaw, normalize, searchDeals, getDealsByIds, employees, employeeDirectory, writeFields, write, api };
 }

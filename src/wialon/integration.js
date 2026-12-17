@@ -117,6 +117,8 @@ export function createWialonIntegration({config={},store,portal,client=createWia
         if(booking.manualAssignment && result.masterId && result.masterId!==(booking.masterId || ''))throw new WialonError('WIALON_LOCAL_ASSIGNMENT','В приложении мастер назначен вручную. Снимите назначение или согласуйте выбор в Logistics.');
         // Only a Wialon assignment may be automatically removed by Wialon.
         if(result.masterId || booking.assignmentSource==='wialon'){
+          if(booking.masterId && !result.masterId)(booking.removedMasters ||= []).push(booking.masterId);
+          if(booking.masterId!==result.masterId)booking.crmAssignmentPending=Boolean(result.masterId);
           booking.masterId=result.masterId;booking.masterIds=result.masterId?[result.masterId]:[];
           booking.actualStart=result.actualStart;booking.assignmentSource='wialon';booking.manualAssignment=false;
           Object.assign(booking,candidateFields(booking,state));
@@ -294,7 +296,7 @@ export function createWialonIntegration({config={},store,portal,client=createWia
   }
   async function availability(){
     await pull();const state=await store.read();
-    return {enabled,health,revision:state.revision,assignments:enabled?state.bookings.map(b=>({id:b.id,masterId:b.masterId,masterIds:b.masterIds,actualStart:b.actualStart,manualAssignment:b.manualAssignment,assignmentSource:b.assignmentSource,status:b.status,wialon:b.wialon})):[],reservations:enabled?[...(state.reservations || []),...state.bookings.filter(b=>b.status!=='cancelled' && b.masterIds?.length).map(b=>({id:'app-'+b.id,bookingId:b.id,masterIds:b.masterIds,date:b.date,actualStart:b.actualStart,duration:b.duration,status:'planned'}))]:[]};
+    return {enabled,health,revision:state.revision,assignments:enabled?state.bookings.map(b=>({id:b.id,removalPending:Boolean(b.removedMasters?.length && b.syncState!=='pending'),removalWarning:b.removalWarning,crmAssignmentPending:Boolean(b.crmAssignmentPending),masterId:b.masterId,masterIds:b.masterIds,actualStart:b.actualStart,manualAssignment:b.manualAssignment,assignmentSource:b.assignmentSource,status:b.status,wialon:b.wialon})):[],reservations:enabled?[...(state.reservations || []),...state.bookings.filter(b=>b.status!=='cancelled' && b.masterIds?.length).map(b=>({id:'app-'+b.id,bookingId:b.id,masterIds:b.masterIds,date:b.date,actualStart:b.actualStart,duration:b.duration,status:'planned'}))]:[]};
   }
   async function listUnits(){configured();return (await client.units()).map(u=>({id:String(u.id),name:String(u.nm || '')}));}
   async function retry(id){

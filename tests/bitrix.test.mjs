@@ -882,3 +882,34 @@ test('потеря ответа таймлайна не отменяет сня�
  await remove(result.revision);
  assert.equal(f.writes.filter(w=>w.path==='/timelines').length,1);
 });
+
+test('назначение проверяет Wialon один раз перед записью и не перезаписывает чужой выбор',async t=>{
+ const f=await setup(t),saved=await f.service.save(await input(f),context);
+ let checks=0;
+ const wialon={
+   enabled:true,
+   pull(){assert.fail('Повторное чтение Wialon до проверки не требуется');},
+   async refreshState(){checks++;},
+   capture(){},invalidate(){},kick(){}
+ };
+ const service=createPlanningService({crm:f.crm,store:f.store,wialon});
+ const request={masterId:'m1',expectedMasterId:'',revision:saved.revision};
+ const result=await service.assignMaster(saved.booking.id,request,context);
+ assert.equal(checks,1);
+ assert.equal(result.booking.masterId,'m1');
+ await assert.rejects(service.assignMaster(saved.booking.id,{...request,masterId:'',revision:result.revision},context),{code:'STATE_CHANGED'});
+ assert.equal((await f.store.read()).bookings[0].masterId,'m1');
+});
+
+test('если Wialon назначил мастера во время сохранения, CRM не перезаписывается',async t=>{
+ const f=await setup(t),saved=await f.service.save(await input(f),context);
+ const wialon={enabled:true,async refreshState(state,persist){
+   Object.assign(state.bookings[0],{masterId:'m1',masterIds:['m1'],assignmentSource:'wialon'});
+   await persist(state);
+ }};
+ const service=createPlanningService({crm:f.crm,store:f.store,wialon});
+ const writes=f.writes.length;
+ await assert.rejects(service.assignMaster(saved.booking.id,{masterId:'',revision:saved.revision},context),{code:'STATE_CHANGED'});
+ assert.equal(f.writes.length,writes);
+ assert.equal((await f.store.read()).bookings[0].assignmentSource,'wialon');
+});

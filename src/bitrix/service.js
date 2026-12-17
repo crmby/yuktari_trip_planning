@@ -373,18 +373,21 @@ export function createPlanningService({ crm, store, managerIds = [], appUrl, wia
   }
 
   async function assignMaster(id,input,context){
-    requireSection(await permissions(context),'sheet','booking');
-    await wialon?.pull();
     const result=await store.transaction(async(state,persist)=>{
       requireSection(accessFor(context,state),'sheet','booking');
       if(input.revision!==state.revision)throw new AppError(409,'STATE_CHANGED','Выезды изменились. Обновите маршрутный лист.');
       const booking=state.bookings.find(b=>b.id===id);
       if(!booking || booking.status==='cancelled')throw new AppError(404,'BOOKING_NOT_FOUND','Активный выезд не найден.');
+      if(input.expectedMasterId!==undefined && input.expectedMasterId!==(masterIds(booking)[0] || '')){
+        throw new AppError(409,'STATE_CHANGED','Назначение уже изменилось. Проверьте выезд.');
+      }
       const current=await crm.getDeal(booking.dealId,context,{includeProducts:wialon?.enabled===true}),meta=await crm.metadata(context);
       if(booking.syncState==='pending')throw new AppError(409,'CRM_RECONCILIATION_REQUIRED','Дождитесь подтверждения сохранения выезда.');
       const masterId=String(input.masterId || '');
       booking.funnel=String(current.funnel);
+      // One fresh Wialon snapshot under the lock, after the slower CRM reads.
       await wialon?.refreshState(state,persist);
+      if(input.revision!==state.revision)throw new AppError(409,'STATE_CHANGED','Занятость изменилась. Проверьте выезд и повторите выбор.');
       if(masterId){const issue=assignmentError(masterId,booking,planningState(state));if(issue)throw new AppError(409,'MASTER_UNAVAILABLE',issue);}
       if(masterId && (booking.masterId!==masterId || booking.crmAssignmentPending)){
         await writeAssignment(current,state.masters.find(m=>m.id===masterId),meta,context);

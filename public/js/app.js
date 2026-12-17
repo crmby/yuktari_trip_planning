@@ -260,32 +260,56 @@ function updateAvailability() {
 }
 $('#booking-reassign').addEventListener('click',()=>{formReassigning=true;updateAvailability();});
 
-let assigningBooking=null;
-function assignmentChoices(){
- const b=state.bookings.find(b=>b.id===assigningBooking);if(!b)return;
- $('#assign-form button[type="submit"]').disabled=wialonBlocked();
- if(wialonBlocked()){options($('#assign-master'),[],wialonMessage);return;}
- const candidates=assignmentOptions(b,state);
- options($('#assign-master'),candidates.map(m=>({value:m.id,label:m.name})),'Ожидает назначения — снять мастера');
+let assigningBooking=null, initialMaster='', assignmentSaving=false;
+function assignmentChoices(reset=false){
+ const booking=state.bookings.find(b=>b.id===assigningBooking);
+ const select=$('#assign-master'),submit=$('#assign-form button[type="submit"]');
+ const changed=!booking || booking.status==='cancelled' || (masterIds(booking)[0] || '')!==initialMaster;
+ const selected=reset?initialMaster:select.value;
+ const candidates=changed?[]:assignmentOptions(booking,state).map(m=>({value:m.id,label:m.name}));
+ const unavailable=Boolean(selected && !candidates.some(m=>m.value===selected));
+ if(unavailable)candidates.unshift({value:selected,label:masterNames([selected])+' (недоступен)'});
+ const signature=JSON.stringify(candidates);
+ if(select.dataset.choices!==signature){
+   options(select,candidates,'Ожидает назначения — снять мастера');
+   select.dataset.choices=signature;
+ }
+ if(select.value!==selected)select.value=selected;
+ select.disabled=assignmentSaving || changed;
+ submit.disabled=assignmentSaving || changed || wialonBlocked() || unavailable;
+ submit.textContent=assignmentSaving?'Сохраняем…':'Сохранить назначение';
+ $('#assignment-status').textContent=changed?'Выезд изменился. Откройте назначение заново.':
+   wialonBlocked()?wialonMessage:unavailable?'Мастер недоступен. Выберите другого мастера или снимите назначение.':'График и занятость проверяются при сохранении.';
 }
-async function openAssignment(id){
- try{
-  if(live){await loadLiveCalendar();await refreshWialon();}
-  const b=state.bookings.find(b=>b.id===id);if(!b)return;
-  assigningBooking=id;assignmentChoices();
-  const assigned=masterIds(b)[0];if(assigned && [...$('#assign-master').options].some(o=>o.value===assigned))$('#assign-master').value=assigned;
-  $('#assign-dialog').showModal();
- }catch(error){notify(error.message,true);}
+function openAssignment(id){
+ const booking=state.bookings.find(b=>b.id===id);
+ if(!booking || assignmentSaving)return;
+ assigningBooking=id;
+ initialMaster=masterIds(booking)[0] || '';
+ assignmentChoices(true);
+ $('#assign-dialog').showModal();
 }
+$('#assign-master').addEventListener('change',()=>assignmentChoices());
 
 $('#assign-form').addEventListener('submit',async event=>{
- event.preventDefault();const b=state.bookings.find(b=>b.id===assigningBooking),masterId=$('#assign-master').value;if(!b)return;
+ event.preventDefault();
+ if(assignmentSaving)return;
+ assignmentChoices();
+ if($('#assign-form button[type="submit"]').disabled)return;
+ const b=state.bookings.find(b=>b.id===assigningBooking),masterId=$('#assign-master').value;
  try{
   if(masterId){const issue=assignmentError(masterId,b,state);if(issue)throw new Error(issue);}
-  if(live){const result=await api('/bookings/'+encodeURIComponent(b.id)+'/assign',{masterId,revision:state.revision});state.bookings=state.bookings.map(b=>b.id===result.booking.id?result.booking:b);state.revision=result.revision;}
+  assignmentSaving=true;assignmentChoices();
+  if(live){const result=await api('/bookings/'+encodeURIComponent(b.id)+'/assign',{masterId,expectedMasterId:initialMaster,revision:state.revision});state.bookings=state.bookings.map(b=>b.id===result.booking.id?result.booking:b);state.revision=result.revision;}
   else if(!await commit(next=>{const booking=next.bookings.find(row=>row.id===b.id);booking.masterIds=masterId?[masterId]:[];booking.masterId=masterId;booking.manualAssignment=Boolean(masterId);const result=masterId?{}:findSlot({...booking,windowStart:booking.actualStart,windowEnd:time(minutes(booking.actualStart)+booking.duration)},next,booking.id);booking.candidateIds=result.masterIds || [];booking.dayRouteMasterIds=result.dayRouteMasterIds || [];booking.settingsMasterIds=result.settingsMasterIds || [];},masterId?'Мастер назначен.':'Назначение снято.'))return;
-  $('#assign-dialog').close();renderAll();const warning=state.bookings.find(item=>item.id===b.id)?.removalWarning;notify(warning || (masterId?'Мастер назначен.':'Назначение снято. Ожидает назначения.'),Boolean(warning));if(live)await loadLiveCalendar();
- }catch(error){notify(error.message,true);}
+  $('#assign-dialog').close();renderAll();const warning=state.bookings.find(item=>item.id===b.id)?.removalWarning;notify(warning || (masterId?'Мастер назначен.':'Назначение снято. Ожидает назначения.'),Boolean(warning));if(live){tripUpdates?.postMessage('changed');void loadLiveCalendar();}
+ }catch(error){
+   notify(error.message,true);
+   if(live && ['STATE_CHANGED','MASTER_UNAVAILABLE','BOOKING_NOT_FOUND'].includes(error.code))void loadLiveCalendar().then(()=>assignmentChoices());
+ }finally{
+   assignmentSaving=false;
+   if($('#assign-dialog').open)assignmentChoices();
+ }
 });
 async function cancelFromSheet(id){
  const booking=state.bookings.find(b=>b.id===id);if(!booking)return;

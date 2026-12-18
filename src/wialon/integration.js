@@ -3,6 +3,7 @@ import { createWialonClient, WialonError } from './client.js';
 import { bookingLabel, digest, orderPayload, orderMatches, orderDifferences, differenceLabels, candidates, mappedUnits, mergeCompatibility, COMPATIBILITY_FIELD, remoteAssignment, remoteReservations, candidateFields, unixTime } from './model.js';
 
 const hasRoute=order=>Number(order?.p?.r?.id)>0;
+const inPlanning=order=>!hasRoute(order) && [0,'0'].includes(order.s) && [0,'0'].includes(order.u);
 const routeMatches=(order,unit,booking)=>hasRoute(order) && Number(order.s)===1 &&
   Number(order.u)===Number(unit) && Number(order.p.r.vt)===unixTime(booking.date,booking.actualStart);
 const contentMatches=(order,payload)=>orderDifferences(order,payload).every(field=>field==='x' || field==='y');
@@ -58,8 +59,8 @@ export function createWialonIntegration({config={},store,portal,client=createWia
     const reservationsChanged=digest(state.reservations || [])!==digest(reservations);
     let changed=reservationsChanged;
     state.reservations=reservations;
-    // A rejected order can retain both the unit and route. Release its previous
-    // Wialon assignment before checking any other order in the same snapshot.
+    // Release confirmed removals before matching other orders, even if the
+    // customer window or other fields changed when the route was deleted.
     const byLabel=new Map();
     for(const order of orders){
       const label=order.p?.cid;
@@ -70,18 +71,28 @@ export function createWialonIntegration({config={},store,portal,client=createWia
     let released=false;
     for(const job of jobs){
       const matches=byLabel.get(job.label);
-      if(matches?.length!==1 || Number(matches[0].s)!==4 || job.cancel || job.resourceId!==config.resourceId)continue;
+      if(matches?.length!==1 || job.cancel || job.resourceId!==config.resourceId)continue;
       const order=matches[0],booking=savedBooking(state,job.id);
+      const returned=job.hadRoute && inPlanning(order);
+      if(!returned && Number(order.s)!==4)continue;
       if(!booking || booking.status==='cancelled' || booking.syncState!=='synced' ||
-         booking.assignmentSource!=='wialon' || booking.manualAssignment || !booking.masterId ||
+         !booking.masterId ||
          String(order.id)!==job.orderId || !job.orderUid || String(order.uid)!==job.orderUid)continue;
+      if(booking.manualAssignment){
+        if(!returned || job.exportedSignature!==job.signature || job.routeUncertain)continue;
+      }else if(booking.assignmentSource!=='wialon')continue;
       (booking.removedMasters ||= []).push(booking.masterId);
       booking.masterId='';booking.masterIds=[];booking.crmAssignmentPending=false;
+      booking.manualAssignment=false;
+      booking.assignmentSource='wialon';
       Object.assign(booking,candidateFields(booking,state));
-      Object.assign(job,{status:'blocked',code:'WIALON_REJECTED',remoteFingerprint:'',
+      if(returned)Object.assign(job,{status:'sent',code:'',hadRoute:false,inPlanning:true,
+        remoteFingerprint:digest([order.uid,order.u,order.p?.r || null]),
+        message:'Маршрут удалён. Заявка возвращена в планирование, мастер освобождён.'});
+      else Object.assign(job,{status:'blocked',code:'WIALON_REJECTED',remoteFingerprint:'',
         message:'Заявка отклонена в Logistics. Назначение мастера снято.'});
       show(booking,job);
-      state.audit.push({at:now(),userId:'system:wialon',action:'booking.wialon-rejected',dealId:booking.dealId,orderId:job.orderId});
+      state.audit.push({at:now(),userId:'system:wialon',action:returned?'booking.wialon-route-removed':'booking.wialon-rejected',dealId:booking.dealId,orderId:job.orderId});
       released=true;changed=true;
     }
     for(const job of jobs){
@@ -124,15 +135,11 @@ export function createWialonIntegration({config={},store,portal,client=createWia
       }
       if(!job.orderId){job.orderId=String(order.id);job.orderUid=String(order.uid);changed=true;}
       if(booking.status==='cancelled')continue;
-      const planning=!hasRoute(order) && Number(order.s)===0 && !Number(order.u);
+      const planning=inPlanning(order);
       if(job.inPlanning!==planning){job.inPlanning=planning;changed=true;}
       if(hasRoute(order) && Number(order.s)===1 && !job.hadRoute){job.hadRoute=true;changed=true;}
       if(planning && job.hadRoute){
         job.hadRoute=false;changed=true;
-        if(booking.manualAssignment && booking.masterId && job.exportedSignature===job.signature){
-          booking.manualAssignment=false;booking.assignmentSource='wialon';
-          job.remoteFingerprint='';
-        }
       }
       if(Number(order.s)===4 && job.code==='WIALON_REJECTED')continue;
       if(job.code==='WIALON_REJECTED' && Number(order.s)<=1){
@@ -171,6 +178,7 @@ export function createWialonIntegration({config={},store,portal,client=createWia
       }
       if(job.status==='queued' && booking.manualAssignment && !hasRoute(order))continue;
       if(Number(order.s)>1)continue; // Completion/cancellation is not an implicit app action.
+      if(!Number(order.u) && !planning)continue; // Incomplete snapshot is not a confirmed removal.
       const fingerprint=digest([order.uid,order.u,order.p?.r || null]);
       if(job.remoteFingerprint===fingerprint && job.status!=='conflict')continue;
       try {

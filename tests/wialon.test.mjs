@@ -238,6 +238,25 @@ test('отклонение Wialon не сбрасывает ручное наз�
   order.s=4;await f.integration.pull();
   assert.equal((await f.store.read()).bookings[0].masterId,'m1');
 });
+test('Возврат из маршрута освобождает мастера даже при изменении окна, неполный ответ не снимает бронь',async t=>{
+  const f=await setup(t);await f.integration.flush();
+  const order=f.remote[0];
+  Object.assign(order,{s:1,u:101});
+  order.p.r={id:52,vt:unixTime('2026-11-25','09:00')};
+  await f.integration.pull();
+  assert.ok(assignmentError('m1',booking('b2'),await f.store.read()));
+  order.s=0;delete order.u;order.p.r=null;
+  await f.integration.pull();
+  assert.ok(assignmentError('m1',booking('b2'),await f.store.read()));
+  order.u=0;order.tt+=1800;
+  await f.integration.pull();await f.integration.pull();
+  const state=await f.store.read();
+  assert.equal(assignmentError('m1',booking('b2'),state),null);
+  assert.deepEqual(state.bookings[0].removedMasters,['m1']);
+  assert.equal(state.wialonJobs[0].code,'WIALON_ORDER_CHANGED');
+  assert.equal(state.reservations.length,0);
+});
+
 test('Wialon: назначение резервирует мастера до следующего подбора; снятие освобождает, ожидающие заявки не занимают',async t=>{
   const f=await setup(t);await f.integration.flush();let s=await f.store.read();assert.equal(assignmentError('m1',{...booking('b2'),dealId:'102'},s),null);
   Object.assign(f.remote[0],{u:101,s:1,p:{...f.remote[0].p,r:{id:5,vt:unixTime('2026-11-25','09:00')}}});

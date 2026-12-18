@@ -32,7 +32,7 @@ export function setupMaps({field,notify,escape,masterNames,state,api,live}){
   const $=s=>document.querySelector(s);let addressMap,addressMarker,sheetMap,points,searchGeneration=0,mapGeneration=0;
   async function make(id){const L=await leaflet(),map=L.map(id).setView([53.9,27.56],11);L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:19,attribution:'© <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">OpenStreetMap</a>'}).addTo(map);return map;}
   const input=field('address'),results=$('#address-map-results'),hint=$('#address-hint');
-  let timer,addressLoading,selection=-1,matchedAddress='';
+  let timer,addressLoading,selection=-1,matchedAddress='',manualPin=false;
   function cancel(){
     clearTimeout(timer);searchGeneration++;results.replaceChildren();selection=-1;
     input.setAttribute('aria-expanded','false');input.removeAttribute('aria-activedescendant');
@@ -45,22 +45,28 @@ export function setupMaps({field,notify,escape,masterNames,state,api,live}){
   function choose(address,p){
     cancel();
     input.value=address;field('lat').value=String(p.lat);field('lon').value=String(p.lon);
-    matchedAddress=address;
+    matchedAddress=address;manualPin=!address;
     mark(p,true);hint.textContent='Точка выбрана. При сохранении выезда она запишется в контакт.';
     input.dispatchEvent(new Event('change',{bubbles:true}));
   }
   function preview(p){
-    if(p.street || p.house)mark(p,false);
+    if(p.street || p.house || p.poi)mark(p,false);
     else {addressMarker?.remove();addressMap.setView([p.lat,p.lon],12);}
   }
   function suggest(items){
     for(const [index,p] of items.entries()){
       const button=document.createElement('button');
       button.type='button';button.className='button';button.textContent=p.label;
+      if(p.poi){
+        const detail=document.createElement('small');
+        button.textContent=p.name;
+        detail.textContent=[p.category,p.address].filter(Boolean).join(' · ');
+        button.append(detail);
+      }
       button.id='address-option-'+index;button.setAttribute('role','option');button.tabIndex=-1;
       button.addEventListener('pointerdown',e=>e.preventDefault());
       button.onclick=()=>{
-        if(p.house){choose(p.label,p);return;}
+        if(p.house || p.poi){choose(p.label,p);return;}
         cancel();preview(p);input.value=p.label+', ';input.focus();
         hint.textContent=p.street?'Добавьте номер дома или поставьте точку вручную.':'Укажите улицу и дом.';
       };
@@ -83,24 +89,38 @@ export function setupMaps({field,notify,escape,masterNames,state,api,live}){
         return;
       }
       preview(best);
-      hint.textContent=best.numberMissing?'Дом не найден. Показана улица. Уточните адрес или поставьте точку вручную.':'Выберите адрес из списка или уточните номер дома.';
+      hint.textContent=best.numberMissing?'Дом не найден. Показана улица. Уточните адрес или поставьте точку вручную.':'Выберите адрес или объект из списка.';
       if(document.activeElement===input)suggest(items);
     }catch(error){if(generation===searchGeneration)hint.textContent=error.message;}
+  }
+  async function locate({latlng}){
+    cancel();
+    const generation=searchGeneration,p={lat:latlng.lat,lon:latlng.lng};
+    matchedAddress=input.value=field('lat').value=field('lon').value='';
+    mark(p,true);
+    hint.textContent='Определяем адрес…';
+    const result=await searchAddress.reverse(p).catch(()=>null);
+    if(generation!==searchGeneration || input.value)return;
+    if(!result){
+      choose('',p);
+      hint.textContent='Адрес рядом не найден. Введите его вручную для выбранной точки.';
+      return;
+    }
+    choose(result.label,p);
+    hint.textContent='До ближайшего '+(result.house?'дома':result.street?'ориентира улицы':'объекта')+' около '+Math.round(result.distance)+' м. Проверьте адрес. Точка сохранится в месте клика.';
   }
   async function showAddressMap(){
     if(!$('#address-map-panel').hidden && addressMap){addressMap.invalidateSize();return;}
     $('#address-map-panel').hidden=false;
+    manualPin=false;
+    cancel();
     const generation=searchGeneration;
     try{
       addressLoading ||= make('address-map');
       addressMap=await addressLoading;
       if($('#view-booking').hidden){$('#address-map-panel').hidden=true;return;}
       addressMap.invalidateSize();
-      addressMap.off('click');addressMap.on('click',event=>{
-        const text=input.value.trim();
-        if(!text){notify('Сначала введите адрес.',true);return;}
-        choose(text,{lat:event.latlng.lat,lon:event.latlng.lng});
-      });
+      addressMap.off('click');addressMap.on('click',locate);
       if(generation!==searchGeneration)return;
       addressMarker?.remove();addressMap.setView([53.9,27.56],11);
       const point=addressPoint('|'+field('lat').value+';'+field('lon').value);
@@ -110,8 +130,13 @@ export function setupMaps({field,notify,escape,masterNames,state,api,live}){
       }else if(input.value.trim())await lookup(true);
     }catch(error){addressLoading=null;notify(error.message,true);}
   }
-  input.form.addEventListener('reset',()=>{cancel();matchedAddress='';hint.textContent='';});
+  input.form.addEventListener('reset',()=>{cancel();manualPin=false;matchedAddress='';hint.textContent='';});
   input.addEventListener('input',()=>{
+    if(manualPin){
+      cancel();hint.textContent='Введённый адрес относится к выбранной точке.';
+      if(input.value.trim())return;
+      manualPin=false;
+    }
     cancel();matchedAddress='';field('lat').value='';field('lon').value='';
     addressMarker?.remove();hint.textContent='';
     if(input.value.trim().length>=2)timer=setTimeout(()=>lookup(false),220);
@@ -133,7 +158,7 @@ export function setupMaps({field,notify,escape,masterNames,state,api,live}){
     items[selection].scrollIntoView({block:'nearest'});
   });
   input.addEventListener('focus',()=>{
-    if(!matchedAddress && input.value.trim().length>=2 && !results.children.length){cancel();timer=setTimeout(()=>lookup(false),180);}
+    if(!manualPin && !matchedAddress && input.value.trim().length>=2 && !results.children.length){cancel();timer=setTimeout(()=>lookup(false),180);}
   });
   input.addEventListener('blur',()=>{results.replaceChildren();input.setAttribute('aria-expanded','false');});
   async function show(){

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {addressPoint,locality} from '../public/js/maps.js';
+import {addressPoint,locality,setupMaps} from '../public/js/maps.js';
 import {boundaries} from '../public/js/districts.js';
 
 test('Адрес контакта и координаты Битрикс24',()=>{
@@ -38,4 +38,50 @@ test('Адрес в обеих последовательностях, сокр�
   assert.ok(item.exact);assert.deepEqual((await lookup('улица Алибегова 13 корпус 3, Минск, Беларусь'))[0],item);
   const [suggestion]=await lookup('Минск, ул. Алибекова, 13/3');
   assert.match(suggestion.label,/Алибегова/);assert.ok(!suggestion.exact);
+});
+
+test('Названия и категории объектов, одноимённые базы и обратный поиск',async()=>{
+  const results=await lookup('Лосвидо');
+  assert.match(results[0].label,/Турбаза.*Герасимово/);
+  assert.ok(results.some(r=>r.label.includes('Прудники')));
+  assert.deepEqual((await lookup('тур база Лосвидо'))[0],results[0]);
+  assert.equal((await lookup.reverse(results[0])).label,results[0].label);
+  assert.match((await lookup('Национальная библиотека'))[0].label,/библиотека Беларуси, Минск/);
+  assert.equal(await lookup.reverse({lat:0,lon:0}),null);
+});
+
+test('Клик по карте обновляет адрес, сохраняет точные координаты, учитывает последний клик и ввод',async t=>{
+  class Element extends EventTarget {
+    value=''; children=[];
+    setAttribute(){} removeAttribute(){} replaceChildren(){this.children=[];}
+    append(child){this.children.push(child);}
+  }
+  const fields={address:new Element(),lat:new Element(),lon:new Element()};
+  fields.address.form=new Element();
+  let click;
+  const map={setView(){return this;},invalidateSize(){},off(){},on(_,fn){click=fn;}};
+  const layer=()=>({addTo(){return this;},remove(){}});
+  const old=globalThis.fetch;
+  t.after(()=>{delete globalThis.window;delete globalThis.document;globalThis.fetch=old;});
+  globalThis.window={L:{map:()=>map,tileLayer:layer,circleMarker:layer}};
+  globalThis.document={querySelector:()=>new Element()};
+  globalThis.fetch=async url=>({ok:true,json:async()=>JSON.parse(gunzipSync(await readFile(new URL('../public'+url+'.gz',import.meta.url))))});
+  const show=setupMaps({field:key=>fields[key],notify:assert.fail});
+  await show();
+  const [house]=await lookup('Минск, Щорса 5А'),[place]=await lookup('Лосвидо');
+  const pin=p=>click({latlng:{lat:p.lat+0.00001,lng:p.lon}});
+  await Promise.all([pin(place),pin(house)]);
+  assert.equal(fields.address.value,house.label);
+  assert.equal(+fields.lat.value,house.lat+0.00001);
+  assert.equal(+fields.lon.value,house.lon);
+  const pending=pin(place);
+  fields.address.value='Мой адрес';
+  fields.address.dispatchEvent(new Event('input'));
+  await pending;
+  assert.equal(fields.address.value,'Мой адрес');
+  await pin({lat:0,lon:0});
+  assert.equal(fields.address.value,'');
+  fields.address.value='Новый адрес';
+  fields.address.dispatchEvent(new Event('input'));
+  assert.equal(+fields.lat.value,0.00001);
 });

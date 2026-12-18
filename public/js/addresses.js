@@ -10,6 +10,20 @@ function similar(left,right){
 }
 const streetKey=text=>compact(text).replace(/(?:^|\s)(?:улица|ул|вуліца|вул|пр-т|проспект|праспект|переулок|пер|завулак|шоссе|тракт|проезд|площадь|бульвар|б-р|просп)(?=\s|$)/gu,' ').replace(/\s+/g,' ').trim();
 const point=(lon,lat)=>({lon:lon/1e5,lat:lat/1e5});
+const categories={
+  camp_site:'Кемпинг',resort:'База отдыха',hotel:'Гостиница',guest_house:'Гостевой дом',museum:'Музей',
+  station:'Станция',bus_station:'Автовокзал',aerodrome:'Аэропорт',hospital:'Больница',clinic:'Клиника',
+  pharmacy:'Аптека',school:'Школа',kindergarten:'Детский сад',university:'Университет',library:'Библиотека',
+  shop:'Магазин',mall:'Торговый центр',supermarket:'Супермаркет',convenience:'Магазин',fuel:'АЗС',
+  cafe:'Кафе',restaurant:'Ресторан',bank:'Банк',office:'Офис',park:'Парк',cinema:'Кинотеатр',theatre:'Театр'
+};
+const wordsOf=text=>compact(text).replace(/[^а-яіўa-z0-9]+/gu,' ').trim().replace(/тур база/g,'турбаза');
+const cell=(lon,lat)=>Math.floor(lon*50)*10000+Math.floor(lat*50);
+const meters=(p,x,y)=>Math.hypot((p.lon-x/1e5)*Math.cos(p.lat*Math.PI/180),(p.lat-y/1e5))*111320;
+function placeResult([name,kind,x,y,address]){
+  const category=categories[kind] || 'Объект';
+  return {...point(x,y),poi:true,name,category,address,label:[name,address].filter(Boolean).join(', ')};
+}
 export function createAddressSearch(load){
   const cache=new Map();
   function get(name){
@@ -32,7 +46,7 @@ export function createAddressSearch(load){
       return city;
     });
   }
-  return async function search(address){
+  async function streets(address){
     await init();
     let text=compact(address.replace(/(?:^|[\s,])(?:кв(?:артира)?|офис)\.?\s*[\d/-]+.*$/iu,''));
     text=text.replace(/(?:^|\s)(?:беларусь|беларусь республика|belarus|республика беларусь|г|город|д[её]ревня|аг|пос[её]лок|[0-9]{6})(?=\s|$)/gu,' ').replace(/\s+/g,' ').trim();
@@ -81,7 +95,80 @@ export function createAddressSearch(load){
     matches.sort((a,b)=>a.score-b.score || a.label.length-b.label.length || a.label.localeCompare(b.label,'ru'));
     if(matches.filter(m=>m.exact).length>1)for(const m of matches)m.exact=false;
     return [...suggestions,...matches].slice(0,7);
+  }
+  let catalog;
+  function places(){
+    return catalog ||= buildCatalog().catch(error=>{catalog=null;throw error;});
+  }
+  async function buildCatalog(){
+    const data=await get('places');
+    const index=new Map(),near=new Map();
+    function add(map,key,id){
+      if(!map.has(key))map.set(key,[]);
+      map.get(key).push(id);
+    }
+    const rows=[];
+    for(const [id,[name,type,x,y,,alias]] of data.entries()){
+      if(id && id%4096===0)await new Promise(resolve=>setTimeout(resolve,0));
+      const title=wordsOf(name),terms=wordsOf([title,alias,categories[type]].join(' '));
+      for(const prefix of new Set(terms.split(' ').map(w=>w.slice(0,2))))add(index,prefix,id);
+      add(near,cell(x/1e5,y/1e5),id);
+      rows.push({title,terms});
+    }
+    return {rows,data,index,near};
+  }
+  async function search(address){
+    const results=await streets(address);
+    const query=wordsOf(address);
+    if(query.length<3 || results.some(r=>r.exact) || results[0]?.numberMissing)return results;
+    const {rows,data,index}=await places().catch(()=>({}));
+    if(!rows)return results;
+    const words=query.split(' ').filter(w=>w.length>1);
+    const ids=new Set(words.flatMap(w=>index.get(w.slice(0,2)) || [])),hits=[];
+    for(const id of ids){
+      const {title,terms}=rows[id];
+      const tokens=terms.split(' ');
+      const matches=w=>tokens.some(t=>t.startsWith(w));
+      const exact=words.some(matches);
+      const fuzzy=!exact && words.length===1 && tokens.some(t=>similar(query,t));
+      if(!exact && !fuzzy)continue;
+      if(!fuzzy && !words.every(w=>matches(w) || wordsOf(data[id][4]).split(' ').some(t=>t.startsWith(w))))continue;
+      const tourist=['camp_site','resort','hotel','guest_house'].includes(data[id][1]);
+      const rank=tourist && title.split(' ').includes(query)?-1:title===query?0:title.startsWith(query)?1:title.includes(query)?2:fuzzy?5:3;
+      hits.push({id,rank});
+    }
+    hits.sort((a,b)=>a.rank-b.rank || rows[a.id].title.length-rows[b.id].title.length);
+    const objects=hits.slice(0,6).map(h=>placeResult(data[h.id]));
+    if(!results.length || hits[0]?.rank<=0 && results[0]?.label.toLowerCase()!==query)return [...objects,...results].slice(0,8);
+    return [...results.slice(0,objects.length?3:7),...objects].slice(0,8);
+  }
+  search.reverse=async p=>{
+    await init();
+    const [grid,poi]=await Promise.all([get('grid'),places().catch(()=>null)]);
+    const key=cell(p.lon,p.lat),ids=new Set();
+    let house,street,place;
+    for(const dx of [-10000,0,10000])for(const dy of [-1,0,1]){
+      for(const id of grid[key+dx+dy] || [])ids.add(id);
+      for(const id of poi?.near.get(key+dx+dy) || []){
+        const row=poi.data[id],distance=meters(p,row[2],row[3]);
+        if(distance<35 && (!place || distance<place.distance))place={...placeResult(row),distance};
+      }
+    }
+    await Promise.all([...ids].map(async id=>{
+      const town=cities[id],rows=(await get(town.tile))[id];
+      for(const [name,,x,y,points] of rows){
+        const d=meters(p,x,y);
+        if(d<120 && (!street || d<street.distance))street={label:town.label+', '+name,distance:d,street:true};
+        for(let i=0;i<points.length;i+=3){
+          const distance=meters(p,points[i+1],points[i+2]);
+          if(distance<75 && (!house || distance<house.distance))house={label:town.label+', '+name+', '+points[i],distance,house:true};
+        }
+      }
+    }));
+    if(place && (!house || place.distance<house.distance && house.distance>20))return place;
+    return house || street || null;
   };
+  return search;
 }
 export const searchAddress=createAddressSearch(async name=>{
   const response=await fetch('/addresses/'+name+'.json');

@@ -56,10 +56,36 @@ export function createWialonIntegration({config={},store,portal,client=createWia
     const reservationsChanged=digest(state.reservations || [])!==digest(reservations);
     let changed=reservationsChanged;
     state.reservations=reservations;
+    // A rejected order can retain both the unit and route. Release its previous
+    // Wialon assignment before checking any other order in the same snapshot.
+    const byLabel=new Map();
+    for(const order of orders){
+      const label=order.p?.cid;
+      if(!label)continue;
+      if(!byLabel.has(label))byLabel.set(label,[]);
+      byLabel.get(label).push(order);
+    }
+    let released=false;
+    for(const job of jobs){
+      const matches=byLabel.get(job.label);
+      if(matches?.length!==1 || Number(matches[0].s)!==4 || job.cancel || job.resourceId!==config.resourceId)continue;
+      const order=matches[0],booking=savedBooking(state,job.id);
+      if(!booking || booking.status==='cancelled' || booking.syncState!=='synced' ||
+         booking.assignmentSource!=='wialon' || booking.manualAssignment || !booking.masterId ||
+         String(order.id)!==job.orderId || !job.orderUid || String(order.uid)!==job.orderUid)continue;
+      (booking.removedMasters ||= []).push(booking.masterId);
+      booking.masterId='';booking.masterIds=[];booking.crmAssignmentPending=false;
+      Object.assign(booking,candidateFields(booking,state));
+      Object.assign(job,{status:'blocked',code:'WIALON_REJECTED',remoteFingerprint:'',
+        message:'Заявка отклонена в Logistics. Назначение мастера снято.'});
+      show(booking,job);
+      state.audit.push({at:now(),userId:'system:wialon',action:'booking.wialon-rejected',dealId:booking.dealId,orderId:job.orderId});
+      released=true;changed=true;
+    }
     for(const job of jobs){
       const booking=savedBooking(state,job.id);
       if(!booking || booking.syncState!=='synced' || job.resourceId!==config.resourceId)continue;
-      const matches=orders.filter(order=>order.p?.cid===job.label);
+      const matches=byLabel.get(job.label) || [];
       if(matches.length>1){
         if(job.code!=='WIALON_DUPLICATE'){job.status='conflict';job.code='WIALON_DUPLICATE';job.message='В Wialon несколько заявок с одним ID приложения. Назначение остановлено.';show(booking,job);changed=true;}
         continue;
@@ -78,6 +104,11 @@ export function createWialonIntegration({config={},store,portal,client=createWia
       }
       if(!job.orderId){job.orderId=String(order.id);job.orderUid=String(order.uid);changed=true;}
       if(booking.status==='cancelled')continue;
+      if(Number(order.s)===4 && job.code==='WIALON_REJECTED')continue;
+      if(job.code==='WIALON_REJECTED' && Number(order.s)<=1){
+        Object.assign(job,{status:'sent',code:'',message:'Заявка возвращена в планирование.'});
+        show(booking,job);changed=true;
+      }
       const differences=orderDifferences(order,job.payload);
       const coordinateWarning=differences.some(field=>field==='x' || field==='y')?'Координаты точки в Wialon отличаются от сохранённого адреса. Проверьте точку в Logistics.':'';
       if((job.coordinateWarning || '')!==coordinateWarning){job.coordinateWarning=coordinateWarning;show(booking,job);changed=true;}
@@ -129,7 +160,7 @@ export function createWialonIntegration({config={},store,portal,client=createWia
         show(booking,job);changed=true;
       }catch(error){const failure=safeError(error);if(job.code!==failure.code || job.message!==failure.message){Object.assign(job,failure,{status:'conflict'});show(booking,job);changed=true;}}
     }
-    if(reservationsChanged)invalidate(state);
+    if(reservationsChanged || released)invalidate(state);
     if(changed)state.wialonSnapshotAt=stamp;
     return changed;
   }

@@ -46,7 +46,7 @@ export function createApp(config = {}, dependencies = {}) {
       res.writeHead(503, { 'Content-Type': 'application/json; charset=utf-8' });
       return res.end(req.method === 'HEAD' ? undefined : JSON.stringify({ error: 'INTEGRATION_NOT_CONFIGURED' }));
     }
-    if(/^\/addresses\/(cities|\d{1,4})\.json$/.test(path)){
+    if(/^\/addresses\/(cities|grid|places|\d{1,4})\.json$/.test(path)){
       try{
         const data=await readFile(new URL('../public'+path+'.gz',import.meta.url));
         res.writeHead(200,{'Content-Type':'application/json; charset=utf-8','Content-Encoding':'gzip'});

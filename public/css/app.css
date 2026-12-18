@@ -40,3 +40,5 @@ input[type=search]::-webkit-search-cancel-button{appearance:none;width:12px;heig
 #address-map-results:empty,#address-hint:empty{display:none}#address-map-results{gap:2px;max-height:230px;overflow:auto}#address-map-results .button{justify-content:flex-start;text-align:left;white-space:normal;height:auto;padding:9px 12px}#address-map-results [aria-selected=true]{background:#e2f2ff;color:#0066c4}#address-hint{margin:0 0 10px}
 
 .access-sections .check,.access-sections input[type="checkbox"]{cursor:pointer}
+#address-map-results .button:has(small){flex-direction:column;align-items:flex-start;gap:3px}
+#address-map-results small{color:#536b81;font-weight:400;font-size:12px}

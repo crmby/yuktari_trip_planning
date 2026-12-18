@@ -189,6 +189,47 @@ test('Wialon: неизвестный результат импорта не по
   await next.flush();await next.flush();assert.equal(f.calls.filter(v=>v==='import').length,1);assert.equal((await f.store.read()).bookings[0].wialon.status,'uncertain');
   await assert.rejects(next.retry('b1'),{code:'WIALON_RETRY_DENIED'});
 });
+test('отклонённая заявка с оставшимся объектом освобождает 09:00 для другой сделки в том же снимке',async t=>{
+  const f=await setup(t);
+  await f.integration.flush();
+  const first=f.remote[0],visit=unixTime('2026-11-25','09:00');
+  Object.assign(first,{s:1,u:101,p:{...first.p,r:{id:5,vt:visit}}});
+  await f.integration.pull();
+  assert.equal((await f.store.read()).bookings[0].masterId,'m1');
+  await f.store.transaction(async(s,p)=>{
+    const b={...booking('b2'),dealId:'102',actualStart:'10:00',route:'reserve',funnel:'10'};
+    s.bookings.push(b);
+    f.integration.capture(s,b,{...deal,id:'102',funnel:'10'});
+    const job=s.wialonJobs.pop();
+    s.wialonJobs.unshift(job);
+    Object.assign(job,{orderId:'72',orderUid:'1072',status:'sent'});
+    f.remote.push({...structuredClone(job.payload),id:72,uid:1072,u:101,s:1,p:{...job.payload.p,r:{id:6,vt:visit}}});
+    await p(s);
+  });
+  await f.integration.pull();
+  assert.equal((await f.store.read()).bookings[1].wialon.code,'WIALON_MASTER_UNAVAILABLE');
+  first.s=4;
+  await f.integration.pull();
+  const s=await f.store.read(),[old,next]=s.bookings;
+  assert.equal(old.masterId,'');assert.equal(old.status,'planned');
+  assert.equal(old.wialon.code,'WIALON_REJECTED');
+  assert.equal(old.crmAssignmentPending,false);
+  assert.equal(next.masterId,'m1');assert.equal(next.actualStart,'09:00');
+  assert.equal(next.crmAssignmentPending,true);
+  await f.integration.pull();
+  assert.deepEqual((await f.store.read()).bookings[0].removedMasters,['m1']);
+});
+test('отклонение Wialon не сбрасывает ручное назначение, выполненная заявка не снимает бронь',async t=>{
+  const f=await setup(t);await f.integration.flush();
+  const order=f.remote[0];
+  Object.assign(order,{s:1,u:101,p:{...order.p,r:{id:5,vt:unixTime('2026-11-25','09:00')}}});
+  await f.integration.pull();
+  order.s=2;await f.integration.pull();
+  assert.equal((await f.store.read()).bookings[0].masterId,'m1');
+  await f.store.transaction(async(s,p)=>{s.bookings[0].manualAssignment=true;await p(s);});
+  order.s=4;await f.integration.pull();
+  assert.equal((await f.store.read()).bookings[0].masterId,'m1');
+});
 test('Wialon: назначение резервирует мастера до следующего подбора; снятие освобождает, ожидающие заявки не занимают',async t=>{
   const f=await setup(t);await f.integration.flush();let s=await f.store.read();assert.equal(assignmentError('m1',{...booking('b2'),dealId:'102'},s),null);
   Object.assign(f.remote[0],{u:101,s:1,p:{...f.remote[0].p,r:{id:5,vt:unixTime('2026-11-25','09:00')}}});

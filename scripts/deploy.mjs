@@ -92,7 +92,7 @@ try {
       runtime: 'node20', install: 'cd /opt/app && npm ci --omit=dev',
       start: 'cd /opt/app && node src/server.js', port: '3000', cleanDeploy: 'true',
       displayName: 'Планирование выездов', description: 'Планирование выездов сотрудников Юктари',
-      changelog: process.env.DEPLOY_CHANGELOG || 'Добавлен поиск объектов и определение адреса по точке на карте. Отклонённые заявки Wialon освобождают мастера.',
+      changelog: process.env.DEPLOY_CHANGELOG || 'Отмена выездов синхронизируется с Wialon. При снятии мастера очищается поле сделки, а ошибки CRM показываются только у соответствующего выезда.',
       env: JSON.stringify(runtimeEnv), dataDirs: JSON.stringify([dataDir]),
     })) form.set(name, value);
     if (catalogChoice !== undefined) form.set('showInBitrix24',String(catalogChoice));

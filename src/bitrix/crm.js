@@ -303,7 +303,7 @@ export function createCrm(call, { routeIblockId = '', referenceStore } = {}) {
     if (Object.keys(fields.contact).length) await api(`/contacts/${requireId(contactId)}`, context, { method: 'PATCH', body: fields.contact });
     if (Object.keys(fields.deal).length) await api(`/deals/${requireId(id)}`, context, { method: 'PATCH', body: fields.deal });
   }
-  async function assignment(deal,master,meta,context){
+  function masterValue(master,meta){
     const field=meta.masterField;
     if(!field || field.readonly || field.isReadOnly)throw new AppError(409,'MASTER_FIELD_MISSING','Проверьте доступ к полю мастера '+masterCode+'.');
     let value=requireId(master?.bitrixUserId,'сотрудника Битрикс24');
@@ -312,6 +312,18 @@ export function createCrm(call, { routeIblockId = '', referenceStore } = {}) {
       if(options.length!==1)throw new AppError(409,'MASTER_OPTION_MISSING','В списке мастеров сделки нет однозначного совпадения по ФИО.');
       value=requireId(options[0].ID ?? options[0].id,'варианта поля мастера');
     }
+    return value;
+  }
+  async function clearMaster(deal,master,meta,context){
+    if(!deal.assignedValue || deal.assignedValue!==masterValue(master,meta))return;
+    const field=meta.masterField;
+    const empty=field.multiple===true || field.multiple==='Y' || field.isMultiple===true ? [] : '';
+    await write(deal.id,deal.contactId,{contact:{},deal:{[field.key]:empty}},context);
+    const actual=await getDeal(deal.id,context,{includeProducts:false});
+    if(actual.assignedValue)throw new AppError(409,'MASTER_CLEAR_FAILED','CRM не подтвердила снятие мастера.');
+  }
+  async function assignment(deal,master,meta,context){
+    const field=meta.masterField,value=masterValue(master,meta);
     const funnel=String(deal.funnel),name=assignmentStages[funnel];
     if(!name)throw new AppError(409,'UNKNOWN_FUNNEL','Для воронки не задан этап назначения.');
     const entity=funnel==='0'?'DEAL_STAGE':'DEAL_STAGE_'+funnel;
@@ -331,5 +343,5 @@ export function createCrm(call, { routeIblockId = '', referenceStore } = {}) {
     const stageId=[...ids][0];
     return {expected:{stageId,assignedValue:value},fields:{stageId,[field.key]:(field.multiple===true || field.multiple==='Y' || field.isMultiple===true)?[value]:value}};
   }
-  return { prepareProducts, calendarProducts, assignment, metadata, getDeal, getRaw, normalize, searchDeals, getDealsByIds, employees, employeeDirectory, writeFields, write, api };
+  return { prepareProducts, calendarProducts, assignment, clearMaster, metadata, getDeal, getRaw, normalize, searchDeals, getDealsByIds, employees, employeeDirectory, writeFields, write, api };
 }

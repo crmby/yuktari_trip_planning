@@ -26,7 +26,7 @@ let formReassigning=false;
 const cancellingBookings=new Set();
 let wialonChecking=false,wialonReady=false,wialonMessage='Проверяем занятость Wialon…';
 const wialonBlocked=()=>live && runtimeInfo.wialon?.enabled && !wialonReady;
-const assignmentRetries=new Map();
+const assignmentRetries=new Map(),assignmentWarnings=new Map();
 let syncingAssignment=false;
 async function syncNextAssignment(rows){
   if(syncingAssignment)return;
@@ -38,11 +38,15 @@ async function syncNextAssignment(rows){
     if(result.synced){
       state.revision=Math.max(state.revision,result.revision);
       assignmentRetries.delete(row.id);
-      if(result.warning)notify(result.warning,true);
-    }else assignmentRetries.set(row.id,Date.now()+60000);
+      assignmentWarnings.delete(row.id);
+    }else{
+      if(result.warning)assignmentWarnings.set(row.id,result.warning);
+      assignmentRetries.set(row.id,Date.now()+(result.reason==='ENTITY_NOT_FOUND'?600000:60000));
+    }
   }catch(error){
-    assignmentRetries.set(row.id,Date.now()+60000);
-    notify('Назначение Wialon ожидает записи в CRM. '+error.message,true);
+    const missing=error.code==='ENTITY_NOT_FOUND';
+    assignmentRetries.set(row.id,Date.now()+(missing?600000:60000));
+    assignmentWarnings.set(row.id,missing?'Сделка удалена или недоступна вам. Назначение ожидает записи в CRM.':error.message);
   }finally{syncingAssignment=false;}
 }
 async function refreshWialon(){
@@ -53,7 +57,11 @@ async function refreshWialon(){
     if(data.revision>=state.revision){
       void syncNextAssignment(data.assignments);
       state.reservations=data.reservations;state.revision=data.revision;
-      for(const row of data.assignments){const booking=state.bookings.find(b=>b.id===row.id);if(booking)Object.assign(booking,row);}
+      for(const row of data.assignments){
+        if(!row.crmAssignmentPending && !row.removalPending){assignmentRetries.delete(row.id);assignmentWarnings.delete(row.id);}
+        const booking=state.bookings.find(b=>b.id===row.id);
+        if(booking)Object.assign(booking,row,{removalWarning:row.removalWarning || assignmentWarnings.get(row.id)});
+      }
     }
     wialonReady=true;wialonMessage='';
     if(currentView==='sheet')renderSheet();

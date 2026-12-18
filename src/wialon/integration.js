@@ -46,7 +46,9 @@ export function createWialonIntegration({config={},store,portal,client=createWia
   async function snapshot(){
     configured();
     const stamp=readStamp=Math.max(Date.now(),readStamp+1);
-    return {stamp,orders:await client.orders(config.resourceId)};
+    const orders=await client.orders(config.resourceId);
+    if(!Array.isArray(orders) || orders.some(o=>!o?.id || !o.uid))throw new WialonError('WIALON_ORDERS_UNAVAILABLE','Неполный список заявок Wialon.');
+    return {stamp,orders};
   }
   function applySnapshot(state,{orders,stamp}){
     // A read started before the final admission check may finish afterwards.
@@ -86,6 +88,7 @@ export function createWialonIntegration({config={},store,portal,client=createWia
       const booking=savedBooking(state,job.id);
       if(!booking || booking.syncState!=='synced' || job.resourceId!==config.resourceId)continue;
       const matches=byLabel.get(job.label) || [];
+      if(matches.length && job.missingSince){delete job.missingSince;changed=true;}
       if(matches.length>1){
         if(job.code!=='WIALON_DUPLICATE'){job.status='conflict';job.code='WIALON_DUPLICATE';job.message='В Wialon несколько заявок с одним ID приложения. Назначение остановлено.';show(booking,job);changed=true;}
         continue;
@@ -93,8 +96,25 @@ export function createWialonIntegration({config={},store,portal,client=createWia
       const order=matches[0];
       if(!order){
         if(job.orderId && !job.cancel && booking.status!=='cancelled'){
-          const identityChanged=orders.some(o=>String(o.id)===job.orderId),code=identityChanged?'WIALON_IDENTITY_CHANGED':'WIALON_ORDER_MISSING';
-          if(job.code!==code){job.code=code;job.status='blocked';job.message=identityChanged?'Идентификаторы заявки Wialon изменились. Проверьте связь вручную.':'Связанная заявка отсутствует в Wialon. Сохраните выезд повторно для отправки новой заявки.';show(booking,job);changed=true;}
+          const identityChanged=orders.some(o=>String(o.id)===job.orderId || String(o.uid)===job.orderUid),code=identityChanged?'WIALON_IDENTITY_CHANGED':'WIALON_ORDER_MISSING';
+          if(identityChanged){delete job.missingSince;}
+          else if(job.inPlanning && job.orderUid && booking.status!=='done' && !job.routeUncertain && !job.createUncertain){
+            if(job.missingSince && stamp>job.missingSince){
+              if(booking.masterId)(booking.removedMasters ||= []).push(booking.masterId);
+              Object.assign(booking,{status:'cancelled',masterId:'',masterIds:[],manualAssignment:false,crmAssignmentPending:false});
+              Object.assign(job,{version:job.version+1,cancel:true,remoteDeleted:true,status:'queued',code:'',message:'Заявка удалена из планирования Wialon. Выезд отменён.'});
+              show(booking,job);
+              state.audit.push({at:now(),action:'booking.wialon-deleted',userId:'system:wialon',dealId:booking.dealId,orderId:job.orderId});
+              changed=true;released=true;continue;
+            }
+            job.missingSince=stamp;changed=true;
+          }
+          if(job.code!==code){
+            job.code=code;job.status='blocked';
+            job.message=identityChanged?'Идентификаторы заявки Wialon изменились. Проверьте связь вручную.':
+              job.missingSince?'Проверяем удаление заявки из планирования Wialon.':'Связанная заявка отсутствует в Wialon. Проверьте Logistics.';
+            show(booking,job);changed=true;
+          }
         }
         continue;
       }
@@ -104,6 +124,16 @@ export function createWialonIntegration({config={},store,portal,client=createWia
       }
       if(!job.orderId){job.orderId=String(order.id);job.orderUid=String(order.uid);changed=true;}
       if(booking.status==='cancelled')continue;
+      const planning=!hasRoute(order) && Number(order.s)===0 && !Number(order.u);
+      if(job.inPlanning!==planning){job.inPlanning=planning;changed=true;}
+      if(hasRoute(order) && Number(order.s)===1 && !job.hadRoute){job.hadRoute=true;changed=true;}
+      if(planning && job.hadRoute){
+        job.hadRoute=false;changed=true;
+        if(booking.manualAssignment && booking.masterId && job.exportedSignature===job.signature){
+          booking.manualAssignment=false;booking.assignmentSource='wialon';
+          job.remoteFingerprint='';
+        }
+      }
       if(Number(order.s)===4 && job.code==='WIALON_REJECTED')continue;
       if(job.code==='WIALON_REJECTED' && Number(order.s)<=1){
         Object.assign(job,{status:'sent',code:'',message:'Заявка возвращена в планирование.'});
@@ -237,6 +267,23 @@ export function createWialonIntegration({config={},store,portal,client=createWia
     });
     await pull();
   }
+  async function deleteLinkedOrder(job,existing,orders){
+    if(!existing || job.remoteDeleted)return;
+    if(!job.orderId || !job.orderUid || String(existing.id)!==job.orderId || String(existing.uid)!==job.orderUid)
+      throw new WialonError('WIALON_IDENTITY_CHANGED','Удаление остановлено. Не подтверждена связь с заявкой.');
+    const itemId=Number(config.resourceId),id=Number(existing.id),uid=existing.uid;
+    if(hasRoute(existing)){
+      const routeId=Number(existing.p.r.id);
+      const shared=orders.some(o=>o!==existing && Number(o.p?.r?.id)===routeId);
+      await client.call('order/route_update',{itemId,routeId,callMode:shared?'update':'delete',
+        orders:[{id,uid,callMode:'delete'}]});
+    }else{
+      await client.call('order/update',{itemId,id,uid,callMode:'delete'});
+    }
+    const remaining=await client.orders(config.resourceId);
+    if(remaining.some(o=>String(o.uid)===job.orderUid || o.p?.cid===job.label))
+      throw new WialonError('WIALON_DELETE_UNCONFIRMED','Wialon пока не подтвердил удаление заявки. Проверьте Logistics.');
+  }
   async function exportOne(snapshot,units){
     const {id,version}=snapshot;
     try {
@@ -251,8 +298,7 @@ export function createWialonIntegration({config={},store,portal,client=createWia
       if(snapshot.routeUncertain && !existing && !snapshot.cancel)throw new WialonError('WIALON_ROUTE_UNCERTAIN','Результат создания маршрута неизвестен. Проверьте Logistics. Повтор остановлен.');
       if(snapshot.createUncertain && !existing && !snapshot.orderId){await change(id,version,job=>{job.status='uncertain';job.message='Результат предыдущего импорта неизвестен. Автоматический повтор остановлен; проверьте Logistics.';});return;}
       if(snapshot.cancel){
-        if(hasRoute(existing))throw new WialonError('WIALON_ORDER_IN_ROUTE','Выезд отменён в приложении. Удалите его из построенного маршрута Logistics вручную.');
-        if(existing)await client.call('order/update',{itemId:Number(config.resourceId),id:Number(existing.id),callMode:'delete'});
+        await deleteLinkedOrder(snapshot,existing,orders);
         await profiles(snapshot,[],units);
         await change(id,version,job=>{job.status='cancelled';job.message='Отмена передана в Wialon.';job.code='';});return;
       }

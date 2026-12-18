@@ -300,7 +300,8 @@ test('1: ожидание не резервирует мастеров, назн
  let page=await f.service.calendar('2026-11-25',null,context);assert.deepEqual(page.bookings.find(b=>b.id===second.booking.id).candidateIds,['m2']);
  await assign(first.booking.id,'m2');await assign(second.booking.id,'m1');
  const unassigned=await assign(first.booking.id,'');assert.deepEqual(unassigned.booking.masterIds,[]);assert.deepEqual(unassigned.booking.candidateIds,['m2']);
- assert.equal(f.writes.length,8);
+ assert.equal(f.writes.length,9);
+ assert.deepEqual(f.writes.at(-2).body,{ufCrm1553179535:''});
  assert.equal(f.writes.at(-1).path,'/timelines');
  assert.deepEqual(f.writes.at(-1).body,{entityType:'deal',entityId:101,comment:'Мастер '+f.masters[0].name+' снят с заявки'});
  assert.deepEqual(f.writes.slice(4,7).map(w=>[w.path,w.body.ufCrm1553179535,w.body.stageId]),[

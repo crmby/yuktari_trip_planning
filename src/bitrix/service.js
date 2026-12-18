@@ -61,8 +61,21 @@ export function createPlanningService({ crm, store, managerIds = [], appUrl, wia
   async function postRemovals(state,booking,persist,context){
     if(!booking?.removedMasters?.length || booking.syncState==='pending')return;
     while(booking.removedMasters.length){
-      const id=booking.removedMasters.shift();
-      const name=state.masters.find(m=>m.id===id)?.name || '№'+id;
+      const id=booking.removedMasters[0],master=state.masters.find(m=>m.id===id);
+      const name=master?.name || '№'+id;
+      try{
+        const current=await crm.getDeal(booking.dealId,context,{includeProducts:false});
+        if(!booking.masterId || booking.status==='cancelled'){
+          await crm.clearMaster(current,master,await crm.metadata(context),context);
+        }
+      }catch(error){
+        booking.removalWarning=error.code==='ENTITY_NOT_FOUND'
+          ? 'Сделка недоступна. Проверьте права или наличие карточки.'
+          : 'Снятие мастера ожидает подтверждения CRM.';
+        await persist(state);
+        return;
+      }
+      booking.removedMasters.shift();
       // A timeout may happen after Bitrix has already published the comment.
       // Claim the event durably before POST so another poll cannot duplicate it.
       booking.removalWarning='Снятие мастера сохранено. Проверьте комментарий в таймлайне сделки.';
@@ -199,7 +212,7 @@ export function createPlanningService({ crm, store, managerIds = [], appUrl, wia
       const booking = { ...draft, ...slot,manualAssignment:!cancelling && (input.assignedMasterId!==undefined ? Boolean(input.assignedMasterId) : old?.manualAssignment===true && old?.status!=='cancelled'),candidateIds:cancelling?old?.candidateIds || []:slot.masterIds,masterIds:assigned,masterId:assigned[0] || '', id: newLifecycle?randomUUID():old?.id || randomUUID(), syncState: 'pending', updatedBy: context.id };
       if(old && !newLifecycle){
         if(old.removedMasters?.length)booking.removedMasters=[...old.removedMasters];
-        if(!cancelling && old.masterId && !assigned.length)(booking.removedMasters ||= []).push(old.masterId);
+        if(old.masterId && (cancelling || !assigned.length))(booking.removedMasters ||= []).push(old.masterId);
       }
       if(newLifecycle){
         state.retiredBookings ||= [];state.retiredBookings.push({...old,status:'cancelled',retiredAt:new Date().toISOString(),replacedBy:booking.id});
@@ -360,16 +373,21 @@ export function createPlanningService({ crm, store, managerIds = [], appUrl, wia
       requireSection(accessFor(context,state),'sheet','booking');
       const booking=state.bookings.find(b=>b.id===id);
       if(booking?.removedMasters?.length && booking.syncState!=='pending'){
-        await crm.getDeal(booking.dealId,context,{includeProducts:false});
         await postRemovals(state,booking,persist,context);
-        return {synced:true,revision:state.revision,warning:booking.removalWarning};
+        return {synced:!booking.removedMasters.length,revision:state.revision,warning:booking.removalWarning};
       }
       if(!booking?.crmAssignmentPending || booking.status==='cancelled' || booking.syncState==='pending' ||
         booking.assignmentSource!=='wialon' || !booking.masterId)return {synced:false};
-      const current=await crm.getDeal(booking.dealId,context,{includeProducts:false});
-      const issue=assignmentError(booking.masterId,{...booking,funnel:current.funnel},planningState(state),booking.id);
-      if(issue)throw new AppError(409,'MASTER_UNAVAILABLE',issue);
-      await writeAssignment(current,state.masters.find(m=>m.id===booking.masterId),meta,context);
+      try{
+        const current=await crm.getDeal(booking.dealId,context,{includeProducts:false});
+        const issue=assignmentError(booking.masterId,{...booking,funnel:current.funnel},planningState(state),booking.id);
+        if(issue)throw new AppError(409,'MASTER_UNAVAILABLE',issue);
+        await writeAssignment(current,state.masters.find(m=>m.id===booking.masterId),meta,context);
+      }catch(error){
+        // A missing entity can mean insufficient rights for this particular employee.
+        if(error.code!=='ENTITY_NOT_FOUND')throw error;
+        return {synced:false,reason:error.code,warning:'Сделка или её контакт недоступны. Назначение ожидает записи в CRM.'};
+      }
       delete booking.crmAssignmentPending;
       state.audit.push({at:new Date().toISOString(),userId:context.id,action:'booking.crm-assigned',dealId:booking.dealId,masterId:booking.masterId});
       await persist(state);

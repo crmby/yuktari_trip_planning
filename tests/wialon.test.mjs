@@ -30,6 +30,14 @@ async function setup(t){
       if(method==='item/update_profile_field')units.find(u=>u.id===input.itemId).pflds={1:{n:input.n,v:input.v}};
       else if(method==='order/route_update'){
         const [order]=input.orders;
+        if(order.callMode==='delete'){
+          const route=remote.filter(o=>o.p?.r?.id===input.routeId);
+          assert.equal(input.callMode,route.length>1?'update':'delete');
+          const target=route.find(o=>o.id===order.id && o.uid===order.uid);
+          assert.ok(target);
+          remote.splice(remote.indexOf(target),1);
+          return;
+        }
         assert.deepEqual(input.fu,[order.u]);
         assert.equal(input.callMode,'create');
         assert.equal(order.p.r.id,input.routeId);
@@ -248,6 +256,8 @@ test('Wialon: назначение резервирует мастера до с
   assert.equal((await f.integration.availability()).assignments[0].removalPending,true);
   await service.syncAssignment(s.bookings[0].id,context);
   await service.syncAssignment(s.bookings[0].id,context);
+  assert.deepEqual(crm.writes[1].body,{ufCrm1553179535:''});
+  assert.equal(crm.deals.get('101').stageId,'UC_TEST');
   assert.deepEqual(crm.writes.filter(w=>w.path==='/timelines').map(w=>w.body),[
     {entityType:'deal',entityId:101,comment:'Мастер Тестовый мастер m1 снят с заявки'}
   ]);
@@ -283,10 +293,53 @@ test('Wialon: недоступное или повреждённое поле х
     await f.integration.flush();assert.deepEqual(f.units,original);assert.equal(f.remote.length,0);assert.equal((await f.store.read()).bookings[0].wialon.status,'blocked');
   }
 });
-test('Wialon: отменённая заявка не воскресает; построенный маршрут не переписывается принудительно',async t=>{
+test('Wialon: отмена единственной заявки удаляет маршрут и не создаёт его заново',async t=>{
   const f=await setup(t);await f.integration.flush();Object.assign(f.remote[0],{u:101,s:1,p:{...f.remote[0].p,r:{id:5,vt:unixTime('2026-11-25','09:00')}}});
   await f.store.transaction(async(s,p)=>{s.bookings[0].status='cancelled';f.integration.capture(s,s.bookings[0],deal);await p(s);});await f.integration.flush();await f.integration.pull();
-  const s=await f.store.read();assert.equal(s.bookings[0].status,'cancelled');assert.equal(s.wialonJobs[0].code,'WIALON_ORDER_IN_ROUTE');assert.equal(f.calls.filter(v=>v==='order/update').length,0);assert.equal(f.remote.length,1);
+  const s=await f.store.read();assert.equal(s.bookings[0].status,'cancelled');assert.equal(s.wialonJobs[0].status,'cancelled');assert.equal(f.calls.filter(v=>v==='order/route_update').length,1);assert.equal(f.remote.length,0);
+});
+test('Отмена через форму сохраняет соседнюю заявку и общий маршрут',async t=>{
+  const f=await lifecycle(t);
+  const saved=await f.service.save({...await f.request(),assignedMasterId:'m1'},context);
+  await f.integration.flush();
+  const other=structuredClone(f.remote[0]);other.id=72;other.uid=1072;other.p.cid='other';
+  f.remote.push(other);
+  await f.service.cancelBooking(saved.booking.id,{operationId:randomUUID()},context);
+  await f.integration.flush();
+  assert.deepEqual(f.remote,[other]);
+  assert.equal(f.crm.deals.get('101').ufCrm1553179535,'');
+});
+test('Удаление маршрута снимает ручное назначение, удаление из планирования отменяет выезд после проверки',async t=>{
+  const f=await lifecycle(t);
+  const saved=await f.service.save({...await f.request(),assignedMasterId:'m1'},context);
+  await f.integration.flush();
+  const order=f.remote[0];
+  order.u=0;order.s=0;order.p.r=null;
+  await f.integration.pull();
+  let state=await f.store.read();
+  assert.equal(state.bookings[0].masterId,'');
+  assert.notEqual(state.bookings[0].status,'cancelled');
+  await f.service.syncAssignment(saved.booking.id,context);
+  assert.equal(f.crm.deals.get('101').ufCrm1553179535,'');
+  f.remote.pop();
+  await f.integration.pull();
+  assert.notEqual((await f.store.read()).bookings[0].status,'cancelled');
+  await f.integration.pull();await f.integration.flush();
+  state=await f.store.read();
+  assert.equal(state.bookings[0].status,'cancelled');
+  assert.equal(state.wialonJobs[0].status,'cancelled');
+  assert.equal(f.remote.length,0);
+});
+test('Неполный ответ или смена UID не подтверждают удаление заявки',async t=>{
+  const f=await setup(t);await f.integration.flush();
+  const original=f.remote.pop();await f.integration.pull();
+  f.remote.push({id:1});
+  await assert.rejects(f.integration.pull(),{code:'WIALON_ORDERS_UNAVAILABLE'});
+  f.remote[0]={...original,uid:999};
+  await f.integration.pull();await f.integration.pull();
+  const s=await f.store.read();
+  assert.equal(s.wialonJobs[0].code,'WIALON_IDENTITY_CHANGED');
+  assert.equal(s.bookings[0].status,'planned');
 });
 test('Wialon: удалённая удалённо заявка не создаётся автоматически повторно',async t=>{
   const f=await setup(t);await f.integration.flush();f.remote.length=0;
@@ -501,4 +554,35 @@ test('Отличаем недоступный ресурс Wialon от откл�
     }});
     await assert.rejects(client.orders('12345'),disabled?/Пользователь Wialon отключён/:/core\/search_item/);
   }
+});
+
+test('Недоступная сделка не теряет назначение, сотрудник с доступом завершает запись',async t=>{
+  const f=await setup(t);await f.integration.flush();
+  const order=f.remote[0];
+  Object.assign(order,{s:1,u:101});order.p.r={id:52,vt:unixTime('2026-11-25','09:00')};
+  await f.integration.pull();
+  const crm=fixture(),service=createPlanningService({crm:crm.crm,store:f.store,wialon:f.integration});
+  const get=crm.crm.getDeal;
+  crm.crm.getDeal=async()=>{throw Object.assign(Error('Недоступно'),{code:'ENTITY_NOT_FOUND'});};
+  const result=await service.syncAssignment('b1',context);
+  assert.equal(result.synced,false);assert.equal(result.reason,'ENTITY_NOT_FOUND');
+  assert.equal((await f.store.read()).bookings[0].crmAssignmentPending,true);
+  assert.equal(crm.writes.length,0);
+  crm.crm.getDeal=get;
+  assert.equal((await service.syncAssignment('b1',context)).synced,true);
+  assert.equal(crm.deals.get('101').ufCrm1553179535,'101');
+  order.s=0;order.u=0;order.p.r=null;
+  await f.integration.pull();
+  crm.deals.get('101').ufCrm1553179535='102';
+  await service.syncAssignment('b1',context);
+  assert.equal(crm.deals.get('101').ufCrm1553179535,'102');
+  assert.equal(crm.writes.filter(w=>w.path==='/timelines').length,1);
+});
+
+test('Отмена остаётся неподтверждённой, если Wialon сохранил заявку после запроса удаления',async t=>{
+  const f=await setup(t);await f.integration.flush();
+  await f.store.transaction(async(s,p)=>{s.bookings[0].status='cancelled';f.integration.capture(s,s.bookings[0],deal);await p(s);});
+  f.client.call=async()=>({});
+  await f.integration.flush();
+  assert.equal((await f.store.read()).wialonJobs[0].code,'WIALON_DELETE_UNCONFIRMED');
 });

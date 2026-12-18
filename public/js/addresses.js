@@ -51,7 +51,8 @@ export function createAddressSearch(load){
     let text=compact(address.replace(/(?:^|[\s,])(?:кв(?:артира)?|офис)\.?\s*[\d/-]+.*$/iu,''));
     text=text.replace(/(?:^|\s)(?:беларусь|беларусь республика|belarus|республика беларусь|г|город|д[её]ревня|аг|пос[её]лок|[0-9]{6})(?=\s|$)/gu,' ').replace(/\s+/g,' ').trim();
     if(!text)return [];
-    const words=text.split(' ');
+    const words=text.replace(/^(?:[а-яіў-]+(?:ский|кая) (?:область|район|р-н)\s+)+/u,'')
+      .replace(/^(?:д|веска)\s+(?=[а-яіў])/u,'').split(' ');
     let city;
     for(let i=0;i<words.length && !city;i++){
       for(let n=Math.min(4,words.length-i);n>0;n--){
@@ -69,7 +70,23 @@ export function createAddressSearch(load){
     const house=rest.match(/(?:^|\s)(?:дом\s*|д\s*)?(\d+\s*[а-яa-z]?(?:\s*(?:\/|корпус|корп|к)\s*\d+[а-яa-z]?)?)$/iu);
     const number=house?numberKey(house[1].replace(/\s*(?:корпус|корп|к)\s*(?=\d)/iu,'/')):'';
     const street=streetKey(house?rest.slice(0,house.index):rest);
-    if(street.length<2)return city?[city]:suggestions;
+    if(city && !street && number){
+      const options=[];
+      if(city.tile!=null){
+        const rows=(await get(city.tile))[city.id];
+        for(const [name,,,,points] of rows){
+          for(let i=0;i<points.length;i+=3){
+            if(points[i].replace(/К(?=\d)/g,'/')!==number)continue;
+            options.push({...point(points[i+1],points[i+2]),label:city.label+', '+name+', '+points[i],house:true});
+            break;
+          }
+          if(options.length===7)break;
+        }
+      }
+      if(options.length)return options;
+      return [{...city,label:city.label+', дом '+number,manualHouse:true,numberMissing:true}];
+    }
+    if(street.length<2 || target.tile==null)return city?[city]:suggestions;
     const rows=(await get(target.tile))[target.id];
     const matches=[];
     for(const [name,alias,x,y,points] of rows){
@@ -139,7 +156,8 @@ export function createAddressSearch(load){
     }
     hits.sort((a,b)=>a.rank-b.rank || rows[a.id].title.length-rows[b.id].title.length);
     const objects=hits.slice(0,6).map(h=>placeResult(data[h.id]));
-    if(!results.length || hits[0]?.rank<=0 && results[0]?.label.toLowerCase()!==query)return [...objects,...results].slice(0,8);
+    const preferTourism=results[0]?.tile===null && hits[0]?.rank===-1 && !/^(?:деревня|д\.)\s/iu.test(address);
+    if(!results.length || preferTourism || hits[0]?.rank<=0 && results[0]?.label.toLowerCase()!==query)return [...objects,...results].slice(0,8);
     return [...results.slice(0,objects.length?3:7),...objects].slice(0,8);
   }
   search.reverse=async p=>{

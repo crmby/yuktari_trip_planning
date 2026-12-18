@@ -79,9 +79,21 @@ test('Клик по карте обновляет адрес, сохраняет
   fields.address.dispatchEvent(new Event('input'));
   await pending;
   assert.equal(fields.address.value,'Мой адрес');
+  fields.address.value='деревня Заценье, дом 5';
+  await pin({lat:54.386,lon:28.16});
+  assert.equal(fields.address.value,'деревня Заценье, дом 5');
+  assert.equal(+fields.lon.value,28.16);
   await pin({lat:0,lon:0});
   assert.equal(fields.address.value,'');
   fields.address.value='Новый адрес';
   fields.address.dispatchEvent(new Event('input'));
   assert.equal(+fields.lat.value,0.00001);
+});
+test('Заценье ищется без улицы, точка деревни не выдаётся за дом',async()=>{
+  for(const query of ['деревня Заценье, дом 5','д. Заценье, 5','Заценье 5','Зацэнне, д. 5','Минская область, Логойский район, д. Заценье, 5']){
+    const [item]=await lookup(query);
+    assert.equal(item.label,'Заценье, дом 5');
+    assert.ok(item.manualHouse && !item.exact && !item.house);
+    assert.ok(Math.abs(item.lat-54.38643)<0.001 && Math.abs(item.lon-28.16244)<0.001);
+  }
 });

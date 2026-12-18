@@ -50,7 +50,8 @@ export function setupMaps({field,notify,escape,masterNames,state,api,live}){
     input.dispatchEvent(new Event('change',{bubbles:true}));
   }
   function preview(p){
-    if(p.street || p.house || p.poi)mark(p,false);
+    if(p.manualHouse || p.tile===null){addressMarker?.remove();addressMap.setView([p.lat,p.lon],16);}
+    else if(p.street || p.house || p.poi)mark(p,false);
     else {addressMarker?.remove();addressMap.setView([p.lat,p.lon],12);}
   }
   function suggest(items){
@@ -67,8 +68,8 @@ export function setupMaps({field,notify,escape,masterNames,state,api,live}){
       button.addEventListener('pointerdown',e=>e.preventDefault());
       button.onclick=()=>{
         if(p.house || p.poi){choose(p.label,p);return;}
-        cancel();preview(p);input.value=p.label+', ';input.focus();
-        hint.textContent=p.street?'Добавьте номер дома или поставьте точку вручную.':'Укажите улицу и дом.';
+        cancel();preview(p);input.value=p.manualHouse?p.label:p.label+', ';input.focus();
+        hint.textContent=p.manualHouse?'Поставьте точку на нужном доме.':p.tile===null?'Введите номер дома и поставьте точку на карте.':p.street?'Добавьте номер дома или поставьте точку вручную.':'Укажите улицу и дом.';
       };
       results.append(button);
     }
@@ -89,18 +90,26 @@ export function setupMaps({field,notify,escape,masterNames,state,api,live}){
         return;
       }
       preview(best);
-      hint.textContent=best.numberMissing?'Дом не найден. Показана улица. Уточните адрес или поставьте точку вручную.':'Выберите адрес или объект из списка.';
+      hint.textContent=best.manualHouse?'Показан населённый пункт. Номер дома отсутствует на карте. Поставьте точку на нужном доме.':best.numberMissing?'Дом не найден. Показана улица. Уточните адрес или поставьте точку вручную.':'Выберите адрес или объект из списка.';
       if(document.activeElement===input)suggest(items);
     }catch(error){if(generation===searchGeneration)hint.textContent=error.message;}
   }
   async function locate({latlng}){
     cancel();
-    const generation=searchGeneration,p={lat:latlng.lat,lon:latlng.lng};
+    const generation=searchGeneration,p={lat:latlng.lat,lon:latlng.lng},typed=input.value.trim();
     matchedAddress=input.value=field('lat').value=field('lon').value='';
     mark(p,true);
     hint.textContent='Определяем адрес…';
-    const result=await searchAddress.reverse(p).catch(()=>null);
+    const [result,manual]=await Promise.all([
+      searchAddress.reverse(p).catch(()=>null),
+      /\d/.test(typed)?searchAddress(typed).then(rows=>rows[0]).catch(()=>null):null
+    ]);
     if(generation!==searchGeneration || input.value)return;
+    if(manual?.manualHouse && Math.hypot((manual.lon-p.lon)*0.59,manual.lat-p.lat)<0.025){
+      choose(typed,p);
+      hint.textContent='Номер дома указан вручную. Проверьте выбранную точку.';
+      return;
+    }
     if(!result){
       choose('',p);
       hint.textContent='Адрес рядом не найден. Введите его вручную для выбранной точки.';

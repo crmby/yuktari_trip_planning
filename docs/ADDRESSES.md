@@ -14,6 +14,7 @@
 node --max-old-space-size=5000 scripts/osm-parse.mjs var/osm/belarus-latest.osm.pbf var/osm/all.json
 node --max-old-space-size=5000 scripts/osm-index.mjs var/osm/all.json
 node --max-old-space-size=4500 scripts/osm-places.mjs var/osm/all.json
+node scripts/osm-villages.mjs var/osm/all.json
 npm test
 npm run deploy:check
 ~~~
@@ -25,3 +26,6 @@ npm run deploy:check
 Справочник объектов основан на [выгрузке от 17.12.2026](https://download.geofabrik.de/europe/belarus/belarus-261217.osm.pbf). Отдельно уточнены [турбаза у Герасимово](https://travelandia.ru/vitebsk/bazy-otdyha/turbaza-losvido-683263/) и [комплекс в Прудниках](https://losvido.103.by/). Поиск учитывает названия, категории и населённый пункт. Первый запрос загружает около 3 МБ сжатых данных, далее используется индекс в памяти.
 
 Клик сохраняет координаты выбранной точки. Подсказка использует ближайший дом в пределах 75 м, объект до 35 м или ориентир улицы до 120 м. Для объектов без точного адреса возможна приблизительная привязка. Проверьте адрес перед подтверждением.
+## Деревни без улиц
+
+После индексации адресов добавляются деревни и хутора без адресных записей из выгрузки Geofabrik от 17.12.2026. По запросу «д. Заценье, дом 5» карта показывает населённый пункт. Если номер дома неизвестен справочнику, выберите точку вручную. Центр деревни не используется как координаты дома.

@@ -22,7 +22,7 @@ function index(id,x,y,house){
   if(!buildings.has(small))buildings.set(small,[]);
   buildings.get(small).push(house);
 }
-for(const tile of new Set(cities.map(c=>c[4]))){
+for(const tile of new Set(cities.map(c=>c[4]).filter(id=>id!=null))){
   for(const [id,rows] of Object.entries(read(tile)))for(const [street,,x,y,points] of rows){
     index(+id,x,y);
     for(let i=0;i<points.length;i+=3){

@@ -56,12 +56,13 @@ test('Клик по карте обновляет адрес, сохраняет
     setAttribute(){} removeAttribute(){} replaceChildren(){this.children=[];}
     append(child){this.children.push(child);}
   }
-  const fields={address:new Element(),lat:new Element(),lon:new Element()};
+  const fields={address:new Element(),lat:new Element(),lon:new Element(),dealId:{value:'101'}};
   fields.address.form=new Element();
   let click,move;
   const markers=new Map();
   const map={setView(){return this;},invalidateSize(){},off(){},on(event,fn){if(event==='click')click=fn;else move=fn;},
-    getCenter:()=>({lat:54.38662,lng:28.15385}),getZoom:()=>17,getBounds:()=>({contains:()=>true})};
+    getCenter:()=>({lat:54.38662,lng:28.15385}),getZoom:()=>17,getBounds:()=>({contains:()=>true}),
+    latLngToContainerPoint:([lat,lon])=>({x:lon*1e5,y:lat*1e5})};
   const layer=()=>({addTo(){return this;},remove(){},clearLayers(){markers.clear();}});
   const old=globalThis.fetch;
   t.after(()=>{delete globalThis.window;delete globalThis.document;globalThis.fetch=old;});
@@ -69,10 +70,22 @@ test('Клик по карте обновляет адрес, сохраняет
     marker:(_,opts)=>({on(event,fn){markers.set(opts.icon.html.textContent,fn);return layer();}})}};
   globalThis.document={querySelector:()=>new Element(),createElement:()=>new Element()};
   globalThis.fetch=async url=>({ok:true,json:async()=>JSON.parse(gunzipSync(await readFile(new URL('../public'+url+'.gz',import.meta.url))))});
-  const show=setupMaps({field:key=>fields[key],notify:assert.fail});
+  const deal={id:'101',title:'Минская обл. - Борисовский р-н район - д. Ганцевичи - ул. Гагарина, дом 1, квартира 7'};
+  const show=setupMaps({field:key=>fields[key],notify:assert.fail,state:()=>({deals:[deal]})});
   await show();
+  assert.match(fields.address.value,/Борисовский район, д. Ганцевичи, улица Гагарина, 1$/);
+  assert.equal(+fields.lat.value,54.49726);
+  const panel=new Element();panel.hidden=true;
+  document.querySelector=selector=>selector==='#address-map-panel'?panel:new Element();
+  fields.address.value='Минск, Щорса 5А';
+  fields.lat.value=fields.lon.value='';
+  await show();
+  assert.equal(fields.address.value,'Минск, Щорса 5А');
+  assert.ok(+fields.lat.value<54);
   const [house]=await lookup('Минск, Щорса 5А'),[place]=await lookup('Лосвидо');
   const pin=p=>click({latlng:{lat:p.lat+0.00001,lng:p.lon}});
+  await pin({lat:54.06354,lon:27.69962});
+  assert.equal(fields.address.value,'Острошицкий Городок, Пролетарская улица, 15');
   await Promise.all([pin(place),pin(house)]);
   assert.equal(fields.address.value,house.label);
   assert.equal(+fields.lat.value,house.lat+0.00001);
@@ -119,4 +132,40 @@ test('Дома без улиц в разных населённых пункта
   const choices=await lookup('Подгорье 12');
   assert.ok(choices.length>1 && choices.every(p=>!p.exact));
   assert.ok((await lookup('Узборье'))[0].village);
+});
+
+test('Ганцевичи различаются по типу, району и области, выбор сохраняется при вводе улицы',async()=>{
+  const towns=await lookup('Ганцевичи');
+  assert.equal(towns.length,8);
+  assert.equal(new Set(towns.map(t=>t.qualified)).size,8);
+  const village=towns.find(t=>t.district==='Борисовский район');
+  const [address]=await lookup(village.qualified+', Гагарина 1');
+  assert.ok(address.exact);
+  assert.equal(address.lon,28.14893);
+  assert.equal((await lookup.reverse(address)).label,address.label);
+  assert.ok((await lookup('Ганцевичи Гагарина 1')).every(p=>!p.exact));
+  assert.equal((await lookup('Минская область, Ганцевичи')).length,2);
+});
+
+test('Давид-Городок, варианты улицы 8 Марта, номера на карте и приблизительные точки',async()=>{
+  for(const query of ['Давид городок улица 8-ое марта','Давид-Городок, ул. 8 марта','Давид‑Городок, улица Восьмого Марта']){
+    assert.equal((await lookup(query))[0].label,'Давид-Городок, улица 8 Марта');
+  }
+  const [home]=await lookup('Давид городок, 8-е марта, 24');
+  assert.ok(home.exact);
+  assert.equal((await lookup.reverse(home)).label,home.label);
+  const houses=(await lookup.nearby(home)).filter(h=>h.label.includes('8 Марта'));
+  assert.equal(houses.length,32);
+  assert.equal(houses.filter(h=>h.approximate).length,9);
+  const [estimate]=await lookup('Давид-Городок, 8 Марта, 5');
+  assert.ok(estimate.approximate && !estimate.exact);
+});
+
+test('Поиск и выбор номера на улицах других городов и в Острошицком Городке',async()=>{
+  for(const query of ['Острошицкий городок, Пролетарская, дом 15, квартира','Минск, Щорса 5А','Давид Городок, Калинина 25']){
+    const [house]=await lookup(query);
+    assert.ok(house.exact);
+    assert.ok((await lookup.nearby(house)).some(h=>h.label===house.label));
+    assert.equal((await lookup.reverse(house)).label,house.label);
+  }
 });

@@ -38,12 +38,19 @@ export function setupMaps({field,notify,escape,masterNames,state,api,live}){
     numbers.clearLayers();
     if(addressMap.getZoom()<16)return;
     const {lat,lng}=addressMap.getCenter();
-    const items=await searchAddress.nearby({lat,lon:lng}).catch(()=>[]);
-    if(generation!==numberGeneration)return;
     const bounds=addressMap.getBounds();
+    const items=await searchAddress.nearby({lat,lon:lng},bounds).catch(()=>[]);
+    if(generation!==numberGeneration)return;
+    const occupied=new Set();
     for(const p of items){
       const position=[p.lat,p.lon];
       if(!bounds.contains(position))continue;
+      if(addressMap.getZoom()<19){
+        const {x,y}=addressMap.latLngToContainerPoint(position);
+        const key=Math.floor(x/32)+':'+Math.floor(y/22);
+        if(occupied.has(key))continue;
+        occupied.add(key);
+      }
       const label=document.createElement('span');
       label.textContent=p.number;
       const icon=window.L.divIcon({className:'village-number'+(p.approximate?' approximate':''),html:label,iconSize:[24,18]});
@@ -59,7 +66,7 @@ export function setupMaps({field,notify,escape,masterNames,state,api,live}){
   function mark({lat,lon},exact){
     addressMarker?.remove();
     addressMarker=window.L.circleMarker([lat,lon],{radius:9,color:exact?'#0075ff':'#b77a04',fillOpacity:exact?0.65:0.1}).addTo(addressMap);
-    addressMap.setView([lat,lon],exact?17:15);
+    addressMap.setView([lat,lon],exact?Math.max(17,addressMap.getZoom()):16);
   }
   function choose(address,p){
     cancel();
@@ -78,7 +85,12 @@ export function setupMaps({field,notify,escape,masterNames,state,api,live}){
     for(const [index,p] of items.entries()){
       const button=document.createElement('button');
       button.type='button';button.className='button';button.textContent=p.label;
-      if(p.rural && !p.exact){
+      if(p.detail){
+        const detail=document.createElement('small');
+        button.textContent=p.type+' '+p.label;
+        detail.textContent=p.detail;
+        button.append(detail);
+      }else if((p.rural || p.approximate) && !p.exact){
         const detail=document.createElement('small');
         detail.textContent=(p.approximate?'Ориентир · ':'')+p.lat.toFixed(5)+', '+p.lon.toFixed(5);
         button.append(detail);
@@ -92,7 +104,7 @@ export function setupMaps({field,notify,escape,masterNames,state,api,live}){
       button.addEventListener('pointerdown',e=>e.preventDefault());
       button.onclick=()=>{
         if(p.house || p.poi){choose(p.label,p);return;}
-        cancel();preview(p);input.value=p.manualHouse?p.label:p.label+', ';input.focus();
+        cancel();preview(p);input.value=p.numberMissing?input.value:(p.qualified || p.label)+', ';input.focus();
         hint.textContent=p.manualHouse?'Поставьте точку на нужном доме.':p.village || p.tile===null?'Введите номер дома или выберите его на карте.':p.street?'Добавьте номер дома или поставьте точку вручную.':'Укажите улицу и дом.';
       };
       results.append(button);
@@ -114,7 +126,7 @@ export function setupMaps({field,notify,escape,masterNames,state,api,live}){
         return;
       }
       preview(best);
-      if(best.rural){
+      if(best.rural || best.approximate){
         hint.textContent=best.approximate?'Дом отмечен приблизительно. Проверьте и выберите точку.':'Выберите нужный дом на карте или в списке.';
         if(document.activeElement===input)suggest(items);
         return;
@@ -134,7 +146,7 @@ export function setupMaps({field,notify,escape,masterNames,state,api,live}){
       /\d/.test(typed)?searchAddress(typed).then(rows=>rows[0]).catch(()=>null):null
     ]);
     if(generation!==searchGeneration || input.value)return;
-    if(manual?.manualHouse && Math.hypot((manual.lon-p.lon)*0.59,manual.lat-p.lat)<0.025){
+    if(manual?.numberMissing && Math.hypot((manual.lon-p.lon)*0.59,manual.lat-p.lat)<0.025){
       choose(typed,p);
       hint.textContent='Номер дома указан вручную. Проверьте выбранную точку.';
       return;
@@ -171,6 +183,15 @@ export function setupMaps({field,notify,escape,masterNames,state,api,live}){
         matchedAddress=input.value;mark(point,true);
         hint.textContent='Показана точка из контакта.';
       }else if(input.value.trim())await lookup(true);
+      else if(state){
+        const deal=state().deals.find(d=>d.id===field('dealId').value);
+        const title=deal?.title?.trim() || '';
+        if(!/(?:^|[,\s])дом\s+\d/iu.test(title))return;
+        const [item]=await searchAddress(title);
+        if(generation!==searchGeneration || input.value || !item?.house || !item.exact)return;
+        choose(item.label,item);
+        hint.textContent='Адрес найден по названию сделки. Проверьте точку перед сохранением.';
+      }
     }catch(error){addressLoading=null;notify(error.message,true);}
   }
   input.form.addEventListener('reset',()=>{cancel();manualPin=false;matchedAddress='';hint.textContent='';});

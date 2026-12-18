@@ -41,6 +41,11 @@ export function createReadJobs({ now = Date.now, allowWrites = false } = {}) {
     if(job.begin){
       if([...jobs.values()].filter(item=>item.owner===session && !item.result && !item.begin).length<4)job.begin();
     }
+    // Keep a short replay window for lost poll responses, without retaining
+    // a full minute of delivered two-second availability snapshots.
+    if(job.result && job.key==='/api/wialon/availability'){
+      job.expires=Math.min(job.expires,now()+12_000);
+    }
     return job.result || {status:202,body:{success:true,jobId:id}};
   }
   return {start,poll};

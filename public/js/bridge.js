@@ -1,13 +1,13 @@
-async function request(path, body, background = false) {
+async function request(path, body, background, checking, writing) {
   let response;
   try {
-    response = await fetch('/api' + path, { credentials: 'same-origin', cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(25_000),
+    response = await fetch('/api' + path, { credentials: 'same-origin', cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(checking ? 8000 : 25_000),
       ...(background ? {headers:{'X-Planner-Async':'1'}} : {}),
       ...(body === undefined ? {} : { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'yuktari-planner','X-Planner-Async':'1' }, body: JSON.stringify(body) }),
     });
-  } catch { throw Object.assign(new Error('Нет ответа сервера приложения. Если выполнялось сохранение, сначала проверьте его результат.'), { code: 'APP_UNAVAILABLE' }); }
+  } catch { throw Object.assign(new Error('Нет ответа сервера приложения.' + (writing ? ' Проверьте результат сохранения.' : '')), { code: 'APP_UNAVAILABLE' }); }
   let payload;
-  try { payload = await response.json(); } catch { throw Object.assign(new Error('Сервер вернул неожиданный ответ. Проверьте результат сохранения.'), {code:'APP_UNAVAILABLE'}); }
+  try { payload = await response.json(); } catch { throw Object.assign(new Error('Сервер вернул неожиданный ответ.' + (writing ? ' Проверьте результат сохранения.' : '')), {code:'APP_UNAVAILABLE'}); }
   if (!response.ok || payload.success === false) {
     const code = payload.error?.code || (typeof payload.error === 'string' && /^[A-Z0-9_]{1,80}$/.test(payload.error) ? payload.error : '');
     const fallback = response.status === 401 ? 'Нужно заново войти или выдать приложению доступ. Закройте приложение и откройте заново из меню Битрикс24.' : 'Не удалось загрузить данные Битрикс24.';
@@ -18,13 +18,20 @@ async function request(path, body, background = false) {
 }
 
 export async function api(path, body) {
-  let result = await request(path,body,body === undefined);
-  const deadline = Date.now()+610_000;
+  const writing = body !== undefined;
+  const checking = !writing && path === '/wialon/availability';
+  const deadline = Date.now()+(checking ? 20_000 : 610_000);
+  let result = await request(path,body,!writing,checking,writing);
   let delay=150;
   while (result?.pendingJob) {
     if (Date.now() > deadline) throw Object.assign(new Error('Загрузка занимает слишком много времени. Повторите загрузку данных.'),{code:'READ_TIMEOUT'});
     await new Promise(resolve => setTimeout(resolve,delay));
-    result = await request('/read-jobs/'+result.pendingJob);
+    const poll = () => request('/read-jobs/'+result.pendingJob,undefined,false,checking,writing);
+    try { result = await poll(); }
+    catch(error) {
+      if (!checking || error.code !== 'APP_UNAVAILABLE' || Date.now() >= deadline) throw error;
+      result = await poll();
+    }
     delay=Math.min(1500,delay*1.4);
   }
   return result;

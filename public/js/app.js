@@ -1,6 +1,6 @@
 import {addressPoint,setupMaps,locality} from './maps.js';
 import {setupSchedule} from './schedule.js';
-import { calendarBase, reserveGroups, RESERVE_ROUTE, FUNNELS, ROUTES, STATUSES, DEMO_DATE, minutes, time, validDate, shiftFor, conflicts, findSlot, createDemoState, migrateDemoState, masterIds, routesFor,assignmentError,assignmentStatus,assignmentOptions,eligible } from './planner.js';
+import { calendarBase, reserveGroups, RESERVE_ROUTE, FUNNELS, ROUTES, STATUSES, DEMO_DATE, minutes, time, validDate, shiftFor, conflicts, findSlot, routeDiagnostics, createDemoState, migrateDemoState, masterIds, routesFor,assignmentError,assignmentStatus,assignmentOptions,eligible } from './planner.js';
 
 import { api, runtime } from './bridge.js';
 import { createPicker } from './picker.js';
@@ -24,7 +24,8 @@ const routeLabel = id => id===RESERVE_ROUTE ? 'Резервные мастера
 let pendingSync = null, dealResults = [], employeeResults = [], calendarCursor = null, calendarLoading = false;
 let formReassigning=false;
 const cancellingBookings=new Set();
-let wialonChecking=false,wialonReady=false,wialonMessage='Проверяем занятость Wialon…';
+const checkingMessage='Проверяем занятость Wialon…';
+let wialonChecking=false,wialonReady=false,wialonMessage=checkingMessage;
 const wialonBlocked=()=>live && runtimeInfo.wialon?.enabled && !wialonReady;
 const assignmentRetries=new Map(),assignmentWarnings=new Map();
 let syncingAssignment=false;
@@ -54,6 +55,9 @@ async function refreshWialon(){
   wialonChecking=true;
   try{
     const data=await api('/wialon/availability');
+    if(data.health?.ok===false)throw new Error(data.health.message);
+    if(!Number.isFinite(data.revision))throw new Error('Сервер вернул неполные данные.');
+    if(data.revision<state.revision)return;
     if(data.revision>=state.revision){
       void syncNextAssignment(data.assignments);
       state.reservations=data.reservations;state.revision=data.revision;
@@ -65,7 +69,10 @@ async function refreshWialon(){
     }
     wialonReady=true;wialonMessage='';
     if(currentView==='sheet')renderSheet();
-  }catch(error){wialonReady=false;wialonMessage=error.message;}
+  }catch(error){
+    wialonReady=false;
+    wialonMessage='Не удалось проверить занятость Wialon. '+error.message+' Повторяем автоматически.';
+  }
   finally{wialonChecking=false;if(currentView==='booking')updateAvailability();if($('#assign-dialog').open)assignmentChoices();}
 }
 
@@ -248,14 +255,19 @@ function renderDealInfo() {
   $('#deal-info').innerHTML = deal ? `<p><strong>${contactLink(deal)}</strong> · ${escape(deal.phone || '')}</p><p class="muted">${escape(funnelLabel(deal))}</p>${productsNotice(deal)}<ul class="product-list">${deal.products.map(p => `<li><span>${escape(p.name)} × ${escape(p.quantity ?? 1)}</span><span>${money(p.price, p.currency)}</span></li>`).join('')}</ul>` : '';
 }
 function updateAvailability() {
+  const draft=draftFromForm();
+  const details=()=>routeDiagnostics(draft,state,editingBooking,!wialonBlocked())
+    .map(line=>'<p class="availability-detail">'+escape(line)+'</p>').join('');
   if(wialonBlocked()){
     $('#booking-assignee').disabled=true;$('#save-booking').disabled=true;
-    $('#availability-result').textContent=wialonMessage;return;
+    $('#availability-result').innerHTML=escape(wialonMessage)+details()+
+      (wialonMessage===checkingMessage?'':'<button type="button" class="text-link" data-check-availability>Повторить проверку</button>');
+    return;
   }
   $('#booking-assignee').disabled=false;
   const selected=$('#booking-assignee').value;
-  const result = findSlot(draftFromForm(), state, editingBooking);
-  const draft=draftFromForm(),choices=result.error?[]:assignmentOptions({...draft,actualStart:result.actualStart || draft.windowStart},state,editingBooking);
+  const result = findSlot(draft, state, editingBooking);
+  const choices=result.error?[]:assignmentOptions({...draft,actualStart:result.actualStart || draft.windowStart},state,editingBooking);
   const existing=state.bookings.find(b=>b.id===editingBooking),assigned=masterIds(existing || {}),showAssigned=assigned.length>0 && !formReassigning;
   if(showAssigned)for(const id of assigned){const master=state.masters.find(m=>m.id===id);if(!choices.some(m=>m.id===id))choices.push(master || {id,name:'Сотрудник удален'});}
   options($('#booking-assignee'),choices.map(m=>({value:m.id,label:m.name})),'Ожидает назначения');
@@ -266,9 +278,16 @@ function updateAvailability() {
   $('#save-booking').disabled = bookingSaving || Boolean(pendingSync && pendingSync.dealId===field('dealId').value) || Boolean(runtimeInfo.error) || Boolean(runtimeInfo.loading);
   $('#availability-result').innerHTML = showAssigned ? '<p>Назначенный мастер: <strong>'+escape(masterNames(assigned))+'</strong></p>' : pendingSync?.dealId===field('dealId').value
     ? '<p class="availability-detail">Проверяем подтверждение сохранения…</p>' : result.error
-    ? `<p class="availability-detail">${escape(pendingSync?.dealId===field('dealId').value ? 'Проверяем подтверждение сохранения…' : result.error)}</p>`
+    ? '<p class="availability-detail">'+escape(result.error)+'</p>'+details()
     : candidateSummary({...result,route:draft.route,masterIds:[],masterId:'',candidateIds:result.masterIds})+`<p class="availability-detail">Время выезда<strong>${result.actualStart}–${time(minutes(result.actualStart) + Number(field('duration').value))}</strong></p>`;
 }
+$('#availability-result').addEventListener('click',event=>{
+  if(!event.target.closest('[data-check-availability]'))return;
+  wialonMessage=checkingMessage;
+  updateAvailability();
+  void refreshWialon();
+});
+window.addEventListener('online',()=>void refreshWialon());
 $('#booking-reassign').addEventListener('click',()=>{formReassigning=true;updateAvailability();});
 
 let assigningBooking=null, initialMaster='', assignmentSaving=false;
@@ -827,7 +846,7 @@ async function initializeRuntime() {
     }
     renderSelectors();
     $('#route-filter').value = '';
-    wialonReady=false;wialonMessage='Проверяем занятость Wialon…';
+    wialonReady=false;wialonMessage=checkingMessage;
     renderAll(); resetBooking();
     applyAccess();
     if(!runtimeInfo.error && runtimeInfo.wialon?.enabled)void refreshWialon();

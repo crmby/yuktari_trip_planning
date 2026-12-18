@@ -100,6 +100,39 @@ export function validateDraft(draft, state) {
   return null;
 }
 
+function* windowStarts(draft) {
+  const from=Math.ceil(minutes(draft.windowStart)/30)*30,to=minutes(draft.windowEnd);
+  for(let start=from;start+draft.duration<=to;start+=30)yield start;
+}
+function insideShift(shift,start,duration){
+  return shift && start>=minutes(shift.start) && start+duration<=minutes(shift.end);
+}
+
+export function routeDiagnostics(draft,state,ignoreId,checked){
+  if(usesReserve(draft.route) || validateDraft(draft,state))return [];
+  const deal=state.deals.find(d=>d.id===draft.dealId);
+  const starts=[...windowStarts(draft)];
+  const lines=[];
+  for(const master of state.masters){
+    if(master.deletedAt || !master.routeOverrides?.[draft.date]?.includes(draft.route))continue;
+    const shift=shiftFor(master,draft.date);
+    const slots=starts.filter(start=>insideShift(shift,start,draft.duration));
+    let reason;
+    if(!master.active)reason='мастер неактивен';
+    else if(!shift)reason='нет рабочей смены';
+    else if(!slots.length)reason='выезд не помещается в смену '+shift.start+'–'+shift.end;
+    else if(!eligible(master,draft,deal))reason='не выбрана воронка «'+(deal.funnelName || deal.funnel || draft.funnel || 'сделки')+'»';
+    else if(!checked)reason='смена, направление и воронка подходят, занятость ещё не проверена';
+    else {
+      const reserved=blocks(state,master.id,draft.date,ignoreId);
+      if(slots.some(start=>fits(start,draft.duration,reserved)))continue;
+      reason='нет свободного времени с учётом дороги ('+BUFFER+' мин)';
+    }
+    lines.push(master.name+' — '+reason+'.');
+  }
+  return lines;
+}
+
 // Whole job inside the window and shift, 30 minutes between jobs.
 // Maximize simultaneous masters, then choose the earliest start.
 export function findSlot(draft, state, ignoreId = null, assignedIds = []) {
@@ -111,9 +144,8 @@ export function findSlot(draft, state, ignoreId = null, assignedIds = []) {
   const candidates=state.masters.map(master=>({master,shift:shiftFor(master,draft.date),reserved:reservations.get(master.id) || []}))
     .filter(({master,shift})=>shift && eligible(master,draft,deal) && (!assignedIds.length || assignedIds.includes(master.id)));
   let best=null;
-  const from=Math.ceil(minutes(draft.windowStart)/30)*30,to=minutes(draft.windowEnd);
-  for(let start=from;start+draft.duration<=to;start+=30){
-    const available=candidates.filter(({shift,reserved})=>start>=minutes(shift.start) && start+draft.duration<=minutes(shift.end) && fits(start,draft.duration,reserved)).map(c=>c.master.id).sort();
+  for(const start of windowStarts(draft)){
+    const available=candidates.filter(({shift,reserved})=>insideShift(shift,start,draft.duration) && fits(start,draft.duration,reserved)).map(c=>c.master.id).sort();
     const priority=available.filter(id=>draft.route && byId.get(id)?.routeOverrides?.[draft.date]?.includes(draft.route)).length;
     if(available.length && (!best || priority>best.priority || (priority===best.priority && available.length>best.masterIds.length)))best={masterIds:available,masterId:available[0],actualStart:time(start),priority};
   }

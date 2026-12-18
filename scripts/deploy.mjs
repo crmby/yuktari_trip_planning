@@ -92,7 +92,7 @@ try {
       runtime: 'node20', install: 'cd /opt/app && npm ci --omit=dev',
       start: 'cd /opt/app && node src/server.js', port: '3000', cleanDeploy: 'true',
       displayName: 'Планирование выездов', description: 'Планирование выездов сотрудников Юктари',
-      changelog: process.env.DEPLOY_CHANGELOG || 'Одноимённые населённые пункты можно различать по области и району. На карте добавлены номера домов, а при пустом адресе контакта приложение ищет адрес в названии сделки.',
+      changelog: process.env.DEPLOY_CHANGELOG || 'При сбое связи проверка занятости Wialon повторяется автоматически. В форме записи появились пояснения, почему мастера из графика недоступны.',
       env: JSON.stringify(runtimeEnv), dataDirs: JSON.stringify([dataDir]),
     })) form.set(name, value);
     if (catalogChoice !== undefined) form.set('showInBitrix24',String(catalogChoice));

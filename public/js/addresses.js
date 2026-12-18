@@ -30,7 +30,7 @@ export function createAddressSearch(load){
     if(!cache.has(name))cache.set(name,load(name).catch(error=>{cache.delete(name);throw error;}));
     return cache.get(name);
   }
-  let cities,byName;
+  let cities,byName,ruralIndex;
   async function init(){
     if(cities)return;
     const rows=await get('cities');
@@ -41,10 +41,38 @@ export function createAddressSearch(load){
       for(const key of city.keys){
         const other=byName.get(key);
         if(!other)byName.set(key,city);
-        else if(other.id!==id && other.id!==0)other.ambiguous=true;
+        else if(other.id!==id && other.id!==0){
+          other.ambiguous=true;
+          (other.alternatives ||= []).push(id);
+        }
       }
       return city;
     });
+  }
+  async function villageIndex(){
+    if(ruralIndex)return ruralIndex;
+    await init();
+    const data=await get('rural');
+    if(ruralIndex)return ruralIndex;
+    const near=new Map(),towns=new Map();
+    for(const [id,rows] of Object.entries(data)){
+      const city=cities[id];
+      if(!city)continue;
+      const points=rows.map(([number,x,y,approx])=>{
+        const p={...point(x,y),number,house:true,rural:true,approximate:Boolean(approx),label:city.label+', дом '+number};
+        const key=cell(p.lon,p.lat);
+        if(!near.has(key))near.set(key,[]);
+        near.get(key).push(p);
+        return p;
+      });
+      towns.set(city.id,points);
+    }
+    return ruralIndex={near,towns};
+  }
+  async function nearby(p){
+    const {near}=await villageIndex(),key=cell(p.lon,p.lat),items=[];
+    for(const dx of [-10000,0,10000])for(const dy of [-1,0,1])items.push(...near.get(key+dx+dy) || []);
+    return items;
   }
   async function streets(address){
     await init();
@@ -64,7 +92,13 @@ export function createAddressSearch(load){
       }
     }
     const suggestions=city ? [] : cities.filter(c=>c.keys.some(k=>k.startsWith(text))).slice(0,5);
-    if(city && !words.length)return [city];
+    if(city && !words.length){
+      if(city.id!==0 && city.tile!=null){
+        const directory=await villageIndex().catch(()=>null);
+        if(directory?.towns.has(city.id))return [{...city,village:true}];
+      }
+      return [city];
+    }
     const target=city || cities[0];
     const rest=words.join(' ').replace(/(?:^|\s)[а-я-]+(?:ский|кая) (?:область|район|р-н)(?=\s|$)/gu,' ').trim();
     const house=rest.match(/(?:^|\s)(?:дом\s*|д\s*)?(\d+\s*[а-яa-z]?(?:\s*(?:\/|корпус|корп|к)\s*\d+[а-яa-z]?)?)$/iu);
@@ -72,6 +106,12 @@ export function createAddressSearch(load){
     const street=streetKey(house?rest.slice(0,house.index):rest);
     if(city && !street && number){
       const options=[];
+      const directory=await villageIndex().catch(()=>null);
+      for(const id of new Set([city.id,...city.alternatives || []])){
+        for(const p of directory?.towns.get(id) || []){
+          if(p.number.replace(/К(?=\d)/g,'/')===number)options.push({...p});
+        }
+      }
       if(city.tile!=null){
         const rows=(await get(city.tile))[city.id];
         for(const [name,,,,points] of rows){
@@ -80,10 +120,13 @@ export function createAddressSearch(load){
             options.push({...point(points[i+1],points[i+2]),label:city.label+', '+name+', '+points[i],house:true});
             break;
           }
-          if(options.length===7)break;
+          if(options.length>=7)break;
         }
       }
-      if(options.length)return options;
+      if(options.length){
+        if(options.length===1 && options[0].rural && !options[0].approximate && !city.ambiguous)options[0].exact=true;
+        return options.slice(0,7);
+      }
       return [{...city,label:city.label+', дом '+number,manualHouse:true,numberMissing:true}];
     }
     if(street.length<2 || target.tile==null)return city?[city]:suggestions;
@@ -137,7 +180,7 @@ export function createAddressSearch(load){
   async function search(address){
     const results=await streets(address);
     const query=wordsOf(address);
-    if(query.length<3 || results.some(r=>r.exact) || results[0]?.numberMissing)return results;
+    if(query.length<3 || results.some(r=>r.exact) || results[0]?.rural || results[0]?.numberMissing)return results;
     const {rows,data,index}=await places().catch(()=>({}));
     if(!rows)return results;
     const words=query.split(' ').filter(w=>w.length>1);
@@ -160,11 +203,17 @@ export function createAddressSearch(load){
     if(!results.length || preferTourism || hits[0]?.rank<=0 && results[0]?.label.toLowerCase()!==query)return [...objects,...results].slice(0,8);
     return [...results.slice(0,objects.length?3:7),...objects].slice(0,8);
   }
+  search.nearby=nearby;
   search.reverse=async p=>{
     await init();
-    const [grid,poi]=await Promise.all([get('grid'),places().catch(()=>null)]);
     const key=cell(p.lon,p.lat),ids=new Set();
     let house,street,place;
+    for(const item of await nearby(p).catch(()=>[])){
+      const distance=meters(p,item.lon*1e5,item.lat*1e5);
+      if(distance<40 && (!house || distance<house.distance))house={...item,distance};
+    }
+    if(house && house.distance<6)return house;
+    const [grid,poi]=await Promise.all([get('grid'),places().catch(()=>null)]);
     for(const dx of [-10000,0,10000])for(const dy of [-1,0,1]){
       for(const id of grid[key+dx+dy] || [])ids.add(id);
       for(const id of poi?.near.get(key+dx+dy) || []){

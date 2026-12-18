@@ -42,3 +42,7 @@ input[type=search]::-webkit-search-cancel-button{appearance:none;width:12px;heig
 .access-sections .check,.access-sections input[type="checkbox"]{cursor:pointer}
 #address-map-results .button:has(small){flex-direction:column;align-items:flex-start;gap:3px}
 #address-map-results small{color:#536b81;font-weight:400;font-size:12px}
+.village-number{display:grid;place-items:center}
+.village-number span{padding:1px 4px;background:white;color:#174e83;border:1px solid #78a7d1;border-radius:5px;font:600 11px/15px Arial,sans-serif;white-space:nowrap;box-shadow:0 1px 3px #183e5933}
+.village-number.approximate span{background:#fff5d5;border:1px dashed #ac7c22;color:#734b00}
+.village-number:hover span,.village-number:focus span{background:#006adc;color:white}

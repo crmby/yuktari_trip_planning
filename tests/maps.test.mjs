@@ -58,13 +58,16 @@ test('Клик по карте обновляет адрес, сохраняет
   }
   const fields={address:new Element(),lat:new Element(),lon:new Element()};
   fields.address.form=new Element();
-  let click;
-  const map={setView(){return this;},invalidateSize(){},off(){},on(_,fn){click=fn;}};
-  const layer=()=>({addTo(){return this;},remove(){}});
+  let click,move;
+  const markers=new Map();
+  const map={setView(){return this;},invalidateSize(){},off(){},on(event,fn){if(event==='click')click=fn;else move=fn;},
+    getCenter:()=>({lat:54.38662,lng:28.15385}),getZoom:()=>17,getBounds:()=>({contains:()=>true})};
+  const layer=()=>({addTo(){return this;},remove(){},clearLayers(){markers.clear();}});
   const old=globalThis.fetch;
   t.after(()=>{delete globalThis.window;delete globalThis.document;globalThis.fetch=old;});
-  globalThis.window={L:{map:()=>map,tileLayer:layer,circleMarker:layer}};
-  globalThis.document={querySelector:()=>new Element()};
+  globalThis.window={L:{map:()=>map,tileLayer:layer,circleMarker:layer,layerGroup:layer,divIcon:opts=>opts,
+    marker:(_,opts)=>({on(event,fn){markers.set(opts.icon.html.textContent,fn);return layer();}})}};
+  globalThis.document={querySelector:()=>new Element(),createElement:()=>new Element()};
   globalThis.fetch=async url=>({ok:true,json:async()=>JSON.parse(gunzipSync(await readFile(new URL('../public'+url+'.gz',import.meta.url))))});
   const show=setupMaps({field:key=>fields[key],notify:assert.fail});
   await show();
@@ -79,9 +82,12 @@ test('Клик по карте обновляет адрес, сохраняет
   fields.address.dispatchEvent(new Event('input'));
   await pending;
   assert.equal(fields.address.value,'Мой адрес');
-  fields.address.value='деревня Заценье, дом 5';
+  await move();markers.get('5')();
+  assert.equal(fields.address.value,'Заценье, дом 5');
+  assert.equal(+fields.lon.value,28.15385);
+  fields.address.value='деревня Заценье, дом 999';
   await pin({lat:54.386,lon:28.16});
-  assert.equal(fields.address.value,'деревня Заценье, дом 5');
+  assert.equal(fields.address.value,'деревня Заценье, дом 999');
   assert.equal(+fields.lon.value,28.16);
   await pin({lat:0,lon:0});
   assert.equal(fields.address.value,'');
@@ -93,7 +99,24 @@ test('Заценье ищется без улицы, точка деревни �
   for(const query of ['деревня Заценье, дом 5','д. Заценье, 5','Заценье 5','Зацэнне, д. 5','Минская область, Логойский район, д. Заценье, 5']){
     const [item]=await lookup(query);
     assert.equal(item.label,'Заценье, дом 5');
-    assert.ok(item.manualHouse && !item.exact && !item.house);
-    assert.ok(Math.abs(item.lat-54.38643)<0.001 && Math.abs(item.lon-28.16244)<0.001);
+    assert.ok(item.house && item.exact);
+    assert.equal(item.lat,54.38662);assert.equal(item.lon,28.15385);
+    assert.equal((await lookup.reverse(item)).label,item.label);
   }
+  const [estimate]=await lookup('Заценье 21 корпус 2');
+  assert.ok(estimate.approximate && !estimate.exact);
+  assert.equal(estimate.label,'Заценье, дом 21К2');
+  assert.equal((await lookup('Заценье 999'))[0].manualHouse,true);
+});
+
+test('Дома без улиц в разных населённых пунктах, обратный поиск и неоднозначные номера',async()=>{
+  for(const query of ['д. Узборье, дом 140А','Золотеево 6','Задощенье 143']){
+    const [house]=await lookup(query);
+    assert.ok(house.rural && house.exact);
+    assert.equal((await lookup.reverse(house)).label,house.label);
+    assert.ok((await lookup.nearby(house)).some(p=>p.label===house.label));
+  }
+  const choices=await lookup('Подгорье 12');
+  assert.ok(choices.length>1 && choices.every(p=>!p.exact));
+  assert.ok((await lookup('Узборье'))[0].village);
 });

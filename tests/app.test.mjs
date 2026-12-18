@@ -29,7 +29,7 @@ test('сервис отдаёт только каркас и health; конфи�
   assert.equal((await fetch(base + '/api/trips')).status, 503);
   assert.equal((await fetch(base, { method: 'POST' })).status, 405);
   assert.equal((await fetch(base, { method: 'HEAD' })).status, 200);
-  for(const name of ['grid','places']){
+  for(const name of ['grid','places','rural']){
     const response=await fetch(base+'/addresses/'+name+'.json');
     assert.equal(response.status,200);
     await response.arrayBuffer();

@@ -14,7 +14,7 @@ function fields(b,visit){
   }
 }
 function obj(b){const a=[];fields(b,(k,v)=>a[k]=v);return a}
-const chunks=[],places=[],streets=[],houses=[],objects=[];
+const chunks=[],places=[],streets=[],houses=[],objects=[],rural=[];
 const namedObject=t=>(t.name || t['name:ru']) &&
  (t.tourism || t.amenity || t.shop || t.leisure || t.office || t.healthcare || t.historic ||
   t.railway==='station' || t.aeroway==='aerodrome' || t.building==='commercial' || t.landuse==='recreation_ground');
@@ -41,6 +41,7 @@ function collect(t,x,y){
  if(t.place && t.name && ['city','town','village','hamlet','suburb'].includes(t.place))places.push([t.name,t['name:ru'],t.place,x,y]);
  if(t.highway && t.name && t['name:ru'])streets.push([t.name,t['name:ru'],x,y]);
  if(t['addr:housenumber'] && t['addr:street'])houses.push([t['addr:city']||'',t['addr:street'],t['addr:housenumber'],x,y,t['addr:street:ru']]);
+ if(t['addr:housenumber'] && !t['addr:street'])rural.push([t['addr:place']||t['addr:city']||'',t['addr:housenumber'],Math.round(x/100),Math.round(y/100)]);
 }
 function pos(id){
  let l=0,h=chunks.length;
@@ -54,7 +55,7 @@ function way(group,strings){
  const a=obj(group),keys=a[2],values=a[3],refs=a[8];if(!keys||!refs)return;
  const t={};keys.i=values.i=refs.i=0;
  while(keys.i<keys.length)t[strings[read(keys)]]=strings[read(values)];
- if(!namedObject(t) && !(t.highway && t.name && t['name:ru']) && !(t['addr:street'] && t['addr:housenumber']))return;
+ if(!namedObject(t) && !(t.highway && t.name && t['name:ru']) && !t['addr:housenumber'])return;
  let id=0,x=0,y=0,n=0,first;
  while(refs.i<refs.length){id+=delta(refs);if(first===id)break;first??=id;const p=pos(id);if(p){x+=p[0];y+=p[1];n++}}
  if(n)collect(t,Math.round(x/n),Math.round(y/n));
@@ -70,4 +71,4 @@ for(let i=0;i<file.length;){
  });
 }
 console.log(chunks.length,places.length,streets.length,houses.length,houses.filter(h=>h[0]).length,houses.filter(h=>h[5]).length);
-fs.writeFileSync(process.argv[3],JSON.stringify({places,streets,houses,objects}));
+fs.writeFileSync(process.argv[3],JSON.stringify({places,streets,houses,objects,rural}));

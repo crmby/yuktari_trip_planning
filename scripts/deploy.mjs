@@ -92,7 +92,7 @@ try {
       runtime: 'node20', install: 'cd /opt/app && npm ci --omit=dev',
       start: 'cd /opt/app && node src/server.js', port: '3000', cleanDeploy: 'true',
       displayName: 'Планирование выездов', description: 'Планирование выездов сотрудников Юктари',
-      changelog: process.env.DEPLOY_CHANGELOG || 'Добавлено 13 958 населённых пунктов. Теперь можно искать деревню по названию и номеру дома без улицы и уточнять точку на карте.',
+      changelog: process.env.DEPLOY_CHANGELOG || 'Добавлено 49 433 адреса без улицы. Номер дома можно выбрать на карте, приблизительные точки отмечены пунктиром.',
       env: JSON.stringify(runtimeEnv), dataDirs: JSON.stringify([dataDir]),
     })) form.set(name, value);
     if (catalogChoice !== undefined) form.set('showInBitrix24',String(catalogChoice));

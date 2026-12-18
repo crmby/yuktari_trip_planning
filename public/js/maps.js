@@ -32,6 +32,25 @@ export function setupMaps({field,notify,escape,masterNames,state,api,live}){
   const $=s=>document.querySelector(s);let addressMap,addressMarker,sheetMap,points,searchGeneration=0,mapGeneration=0;
   async function make(id){const L=await leaflet(),map=L.map(id).setView([53.9,27.56],11);L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:19,attribution:'© <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">OpenStreetMap</a>'}).addTo(map);return map;}
   const input=field('address'),results=$('#address-map-results'),hint=$('#address-hint');
+  let numbers,numberGeneration=0;
+  async function drawNumbers(){
+    const generation=++numberGeneration;
+    numbers.clearLayers();
+    if(addressMap.getZoom()<16)return;
+    const {lat,lng}=addressMap.getCenter();
+    const items=await searchAddress.nearby({lat,lon:lng}).catch(()=>[]);
+    if(generation!==numberGeneration)return;
+    const bounds=addressMap.getBounds();
+    for(const p of items){
+      const position=[p.lat,p.lon];
+      if(!bounds.contains(position))continue;
+      const label=document.createElement('span');
+      label.textContent=p.number;
+      const icon=window.L.divIcon({className:'village-number'+(p.approximate?' approximate':''),html:label,iconSize:[24,18]});
+      window.L.marker(position,{icon,title:p.label+(p.approximate?' (ориентир)':''),bubblingMouseEvents:false})
+        .on('click',()=>choose(p.label,p)).addTo(numbers);
+    }
+  }
   let timer,addressLoading,selection=-1,matchedAddress='',manualPin=false;
   function cancel(){
     clearTimeout(timer);searchGeneration++;results.replaceChildren();selection=-1;
@@ -47,10 +66,11 @@ export function setupMaps({field,notify,escape,masterNames,state,api,live}){
     input.value=address;field('lat').value=String(p.lat);field('lon').value=String(p.lon);
     matchedAddress=address;manualPin=!address;
     mark(p,true);hint.textContent='Точка выбрана. При сохранении выезда она запишется в контакт.';
+    if(p.approximate)hint.textContent='Положение дома приблизительное. Проверьте точку перед сохранением.';
     input.dispatchEvent(new Event('change',{bubbles:true}));
   }
   function preview(p){
-    if(p.manualHouse || p.tile===null){addressMarker?.remove();addressMap.setView([p.lat,p.lon],16);}
+    if(p.manualHouse || p.village || p.tile===null){addressMarker?.remove();addressMap.setView([p.lat,p.lon],16);}
     else if(p.street || p.house || p.poi)mark(p,false);
     else {addressMarker?.remove();addressMap.setView([p.lat,p.lon],12);}
   }
@@ -58,7 +78,11 @@ export function setupMaps({field,notify,escape,masterNames,state,api,live}){
     for(const [index,p] of items.entries()){
       const button=document.createElement('button');
       button.type='button';button.className='button';button.textContent=p.label;
-      if(p.poi){
+      if(p.rural && !p.exact){
+        const detail=document.createElement('small');
+        detail.textContent=(p.approximate?'Ориентир · ':'')+p.lat.toFixed(5)+', '+p.lon.toFixed(5);
+        button.append(detail);
+      }else if(p.poi){
         const detail=document.createElement('small');
         button.textContent=p.name;
         detail.textContent=[p.category,p.address].filter(Boolean).join(' · ');
@@ -69,7 +93,7 @@ export function setupMaps({field,notify,escape,masterNames,state,api,live}){
       button.onclick=()=>{
         if(p.house || p.poi){choose(p.label,p);return;}
         cancel();preview(p);input.value=p.manualHouse?p.label:p.label+', ';input.focus();
-        hint.textContent=p.manualHouse?'Поставьте точку на нужном доме.':p.tile===null?'Введите номер дома и поставьте точку на карте.':p.street?'Добавьте номер дома или поставьте точку вручную.':'Укажите улицу и дом.';
+        hint.textContent=p.manualHouse?'Поставьте точку на нужном доме.':p.village || p.tile===null?'Введите номер дома или выберите его на карте.':p.street?'Добавьте номер дома или поставьте точку вручную.':'Укажите улицу и дом.';
       };
       results.append(button);
     }
@@ -90,6 +114,11 @@ export function setupMaps({field,notify,escape,masterNames,state,api,live}){
         return;
       }
       preview(best);
+      if(best.rural){
+        hint.textContent=best.approximate?'Дом отмечен приблизительно. Проверьте и выберите точку.':'Выберите нужный дом на карте или в списке.';
+        if(document.activeElement===input)suggest(items);
+        return;
+      }
       hint.textContent=best.manualHouse?'Показан населённый пункт. Номер дома отсутствует на карте. Поставьте точку на нужном доме.':best.numberMissing?'Дом не найден. Показана улица. Уточните адрес или поставьте точку вручную.':'Выберите адрес или объект из списка.';
       if(document.activeElement===input)suggest(items);
     }catch(error){if(generation===searchGeneration)hint.textContent=error.message;}
@@ -116,6 +145,7 @@ export function setupMaps({field,notify,escape,masterNames,state,api,live}){
       return;
     }
     choose(result.label,p);
+    if(result.approximate)return;
     hint.textContent='До ближайшего '+(result.house?'дома':result.street?'ориентира улицы':'объекта')+' около '+Math.round(result.distance)+' м. Проверьте адрес. Точка сохранится в месте клика.';
   }
   async function showAddressMap(){
@@ -129,6 +159,10 @@ export function setupMaps({field,notify,escape,masterNames,state,api,live}){
       addressMap=await addressLoading;
       if($('#view-booking').hidden){$('#address-map-panel').hidden=true;return;}
       addressMap.invalidateSize();
+      if(!numbers){
+        numbers=window.L.layerGroup().addTo(addressMap);
+        addressMap.on('moveend',drawNumbers);
+      }
       addressMap.off('click');addressMap.on('click',locate);
       if(generation!==searchGeneration)return;
       addressMarker?.remove();addressMap.setView([53.9,27.56],11);

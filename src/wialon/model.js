@@ -66,11 +66,18 @@ export function orderDifferences(order,payload){
 }
 export const differenceLabels=fields=>fields.map(field=>FIELD_LABELS[field] || 'неизвестное поле').join(', ');
 export const orderMatches=(order,payload)=>orderDifferences(order,payload).length===0;
+export const scheduledOrder=order=>Number(order?.p?.r?.id)>0 && Number(order.u)>0 && [1,2,3,5].includes(Number(order.s));
 export function remoteAssignment(order,booking,state) {
   if (!Number(order.u)) return {masterId:'',actualStart:booking.actualStart};
   const masters=state.masters.filter(m=>!m.deletedAt && String(m.wialon)===String(order.u));
   if (masters.length!==1) throw new WialonError('WIALON_MAPPING_AMBIGUOUS','Назначенный объект не сопоставлен с единственным действующим мастером.');
   const planned=Number(order.p?.r?.vt);
+  // Logistics owns the saved route. Admission rules apply to new requests only.
+  if(scheduledOrder(order)){
+    const visit=new Date((planned+10800)*1000);
+    const local=planned>0 && Number.isFinite(visit.getTime()) ? visit.toISOString() : '';
+    return {masterId:masters[0].id,actualStart:local.slice(0,10)===booking.date?local.slice(11,16):booking.actualStart};
+  }
   if (!Number.isFinite(planned) || planned<=0) throw new WialonError('WIALON_TIME_REQUIRED','Wialon ещё не передал время посещения. Сохраните маршрут в Logistics.');
   const local=new Date((planned+10800)*1000).toISOString();
   const actualStart=local.slice(11,16),next={...booking,actualStart};
@@ -87,7 +94,7 @@ export function candidateFields(booking,state) {
 export function remoteReservations(orders,state,jobs) {
   const rows=[];
   for(const order of orders){
-    if(!Number(order.u) || Number(order.s)!==1)continue;
+    if(!Number(order.u) || (Number(order.s)!==1 && !(Number(order.s)===5 && scheduledOrder(order))))continue;
     const masters=state.masters.filter(m=>!m.deletedAt && String(m.wialon)===String(order.u));
     if(!masters.length)continue;
     const visit=Number(order.p?.r?.vt),from=visit>0?visit:Number(order.tf),to=visit>0?visit+Number(order.p?.ut):Number(order.tt);

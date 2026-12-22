@@ -12,7 +12,7 @@ import { createWialonIntegration } from '../src/wialon/integration.js';
 import { COMPATIBILITY_FIELD, mergeCompatibility, coordinates, unixTime, candidates, remoteAssignment, remoteReservations, orderPayload,orderMatches,orderDifferences } from '../src/wialon/model.js';
 import { createStore } from '../src/bitrix/store.js';
 import { createPlanningService } from '../src/bitrix/service.js';
-import { assignmentError, findSlot } from '../public/js/planner.js';
+import { assignmentError, conflicts, findSlot } from '../public/js/planner.js';
 import { fixture, context } from './fixtures/crm.mjs';
 
 const config={...readWialonConfig({}),enabled:true,token:'fake-token',resourceId:'12345'};
@@ -128,14 +128,14 @@ test('Wialon: изменение геоточки не блокирует кор
   await f.integration.pull();state=await f.store.read();assert.equal(state.audit.filter(a=>a.action==='booking.wialon-assigned').length,1); // No repeated assignment on every read.
   f.remote[0].x=state.wialonJobs[0].payload.x;f.remote[0].y=state.wialonJobs[0].payload.y;await f.integration.pull();assert.equal((await f.store.read()).bookings[0].wialon.warning,'');
 });
-test('Wialon: предупреждение координат не обходит воронку, время, длительность и требования мастеров',async t=>{
+test('Wialon: назначение из маршрута принимается при расхождении полей и ограничений',async t=>{
   for(const reason of ['funnel','time','duration','requirements']){
     const f=await setup(t);await f.integration.flush();f.remote[0].x+=0.01;
     Object.assign(f.remote[0],{u:101,s:1,p:{...f.remote[0].p,r:{id:5,vt:unixTime('2026-11-25',reason==='time'?'08:00':'09:00')}}});
     if(reason==='funnel')await f.store.transaction(async(s,p)=>{s.masters[0].funnels=['6'];await p(s);});
     if(reason==='duration')f.remote[0].p.ut=3600;
     if(reason==='requirements')f.remote[0].cmp={};
-    await f.integration.pull();const state=await f.store.read();assert.deepEqual(state.bookings[0].masterIds,[],reason);assert.equal(state.bookings[0].wialon.status,'conflict');assert.match(state.bookings[0].wialon.warning,/Координаты точки/);assert.ok(state.reservations.length>0);
+    await f.integration.pull();const state=await f.store.read();assert.deepEqual(state.bookings[0].masterIds,['m1'],reason);assert.equal(state.bookings[0].crmAssignmentPending,true);assert.match(state.bookings[0].wialon.warning,/Координаты точки/);assert.ok(state.reservations.length>0);
   }
 });
 test('Wialon: импорт передаёт поля, длительность в секундах и ограничения обоим объектам; повтор не создаёт дубликат',async t=>{
@@ -154,7 +154,7 @@ test('Wialon: в требования заявки физлица попадае
   assert.equal(Object.values(f.units[0].pflds).some(field=>JSON.parse(field.v).unitRequirements.values.includes(label)),false);
   assert.ok(Object.values(f.units[1].pflds).some(field=>JSON.parse(field.v).unitRequirements.values.includes(label)));
   Object.assign(f.remote[0],{u:101,s:1,p:{...f.remote[0].p,r:{id:5,vt:unixTime('2026-11-25','09:00')}}});
-  await f.integration.pull();const saved=await f.store.read();assert.deepEqual(saved.bookings[0].masterIds,[]);assert.equal(saved.wialonJobs[0].code,'WIALON_MASTER_UNAVAILABLE');assert.equal(saved.reservations.length,1);
+  await f.integration.pull();const saved=await f.store.read();assert.deepEqual(saved.bookings[0].masterIds,['m1']);assert.equal(saved.bookings[0].crmAssignmentPending,true);assert.equal(saved.reservations.length,1);
 });
 test('Wialon: после обновления политики старые метки пересчитываются без повторного импорта',async t=>{
   const f=await setup(t);await f.integration.flush();const label=f.remote[0].p.cid;
@@ -215,7 +215,7 @@ test('отклонённая заявка с оставшимся объекто
     await p(s);
   });
   await f.integration.pull();
-  assert.equal((await f.store.read()).bookings[1].wialon.code,'WIALON_MASTER_UNAVAILABLE');
+  assert.equal((await f.store.read()).bookings[1].masterId,'m1');
   first.s=4;
   await f.integration.pull();
   const s=await f.store.read(),[old,next]=s.bookings;
@@ -281,11 +281,11 @@ test('Wialon: назначение резервирует мастера до с
     {entityType:'deal',entityId:101,comment:'Мастер Тестовый мастер m1 снят с заявки'}
   ]);
 });
-test('Wialon: конфликт маршрута не назначает мастера, но внешняя бронь уже исключает его для другой заявки',async t=>{
+test('Wialon: назначение из Logistics приоритетнее направления дня и блокирует новую запись',async t=>{
   const f=await setup(t);await f.integration.flush();
   await f.store.transaction(async(s,p)=>{s.masters[0].routeOverrides['2026-11-25']=['82'];await p(s);});
   Object.assign(f.remote[0],{u:101,s:1,p:{...f.remote[0].p,r:{id:5,vt:unixTime('2026-11-25','09:00')}}});await f.integration.pull();
-  const s=await f.store.read();assert.deepEqual(s.bookings[0].masterIds,[]);assert.equal(s.bookings[0].wialon.status,'conflict');assert.match(s.bookings[0].wialon.message,/направление/);assert.ok(assignmentError('m1',{...booking('b2'),route:'82'},s));
+  const s=await f.store.read();assert.deepEqual(s.bookings[0].masterIds,['m1']);assert.equal(s.bookings[0].crmAssignmentPending,true);assert.ok(assignmentError('m1',{...booking('b2'),route:'82'},s));
 });
 test('Wialon: рабочее время, резерв, маршрут даты и занятость и воронка обязательны',()=>{
   const b=booking(),m=master('m1',101),s={masters:[m],bookings:[],reservations:[]};assert.equal(candidates(b,s).length,1);
@@ -446,18 +446,18 @@ test('Wialon: запоздалый фоновый ответ не освобож
   release([]);await old;
   assert.equal((await f.store.read()).reservations.length,1);f.client.orders=original;
 });
-test('Wialon: конкурентные назначения одного объекта не назначают его двум заявкам',async t=>{
+test('Wialon: оба назначения из одного маршрута принимаются при параллельных чтениях',async t=>{
   const f=await setup(t);await f.integration.flush();
   await f.store.transaction(async(s,p)=>{const b={...booking('b2'),dealId:'102'};s.bookings.push(b);f.integration.capture(s,b,{...deal,id:'102'});await p(s);});await f.integration.flush();
   for(const order of f.remote)Object.assign(order,{u:101,s:1,p:{...order.p,r:{id:5,vt:unixTime('2026-11-25','09:00')}}});
   await Promise.all([f.integration.pull(),f.integration.pull()]);
-  const s=await f.store.read();assert.ok(s.bookings.filter(b=>b.masterIds.includes('m1')).length<=1);assert.equal(s.reservations.length,2);assert.ok(s.bookings.some(b=>b.wialon.status==='conflict'));
+  const s=await f.store.read();assert.equal(s.bookings.filter(b=>b.masterIds.includes('m1') && b.crmAssignmentPending).length,2);assert.equal(s.reservations.length,2);
 });
-test('Wialon: изменение мастера вручную не отменяется старым событием, конфликт не меняет назначение',async t=>{
+test('Wialon: сохранённый маршрут меняет ручное назначение',async t=>{
   const f=await setup(t);await f.integration.flush();
   await f.store.transaction(async(s,p)=>{Object.assign(s.bookings[0],{masterId:'m2',masterIds:['m2'],manualAssignment:true});await p(s);});
   Object.assign(f.remote[0],{u:101,s:1,p:{...f.remote[0].p,r:{id:5,vt:unixTime('2026-11-25','09:00')}}});await f.integration.pull();
-  const s=await f.store.read();assert.deepEqual(s.bookings[0].masterIds,['m2']);assert.equal(s.wialonJobs[0].code,'WIALON_LOCAL_ASSIGNMENT');
+  const s=await f.store.read();assert.deepEqual(s.bookings[0].masterIds,['m1']);assert.equal(s.bookings[0].crmAssignmentPending,true);
 });
 test('Wialon: транспорт держит токен на сервере, события только будят чтение; методы проверки не пишут',async()=>{
   const requests=[];let loginCount=0,readCount=0;
@@ -573,6 +573,41 @@ test('Отличаем недоступный ресурс Wialon от откл�
     }});
     await assert.rejects(client.orders('12345'),disabled?/Пользователь Wialon отключён/:/core\/search_item/);
   }
+});
+
+test('Три маршрута и 13 заявок попадают в CRM один раз, включая выполненные и визиты с секундами',async t=>{
+  const f=await setup(t),crm=fixture();
+  const service=createPlanningService({crm:crm.crm,store:f.store,wialon:f.integration});
+  await f.store.transaction(async(s,persist)=>{
+    for(let i=1;i<13;i++){
+      const id=String(101+i),b={...booking('b'+(i+1)),dealId:id};
+      crm.deals.set(id,{...crm.deals.get('101'),id});
+      s.bookings.push(b);
+      f.integration.capture(s,b,{...deal,id});
+    }
+    await persist(s);
+  });
+  for(let i=0;i<13 && f.remote.length<13;i++)await f.integration.flush();
+  assert.equal(f.remote.length,13);
+  const jobs=(await f.store.read()).wialonJobs;
+  for(const order of f.remote){
+    const i=jobs.findIndex(j=>j.label===order.p.cid);
+    Object.assign(order,{u:i<10?101:102,s:i>=3 && i<10?2:1});
+    order.p.r={id:i<10?1:i===10?2:3,vt:unixTime('2026-11-25','09:00')+i*1800+(i>1?18:0)};
+  }
+  await f.integration.pull();
+  const state=await f.store.read();
+  assert.equal(state.bookings.filter(b=>b.crmAssignmentPending).length,13);
+  assert.deepEqual(conflicts(state.bookings[0],state),[]);
+  assert.ok(assignmentError('m1',booking('new'),state));
+  for(const b of state.bookings){
+    assert.equal(b.windowEnd,'12:00');
+    assert.equal((await service.syncAssignment(b.id,context)).synced,true);
+    assert.equal(crm.deals.get(b.dealId).ufCrm1553179535,Number(b.dealId)<111?'101':'102');
+  }
+  await f.integration.pull();
+  assert.equal((await f.store.read()).bookings.some(b=>b.crmAssignmentPending),false);
+  assert.equal(crm.writes.length,13);
 });
 
 test('Недоступная сделка не теряет назначение, сотрудник с доступом завершает запись',async t=>{

@@ -156,7 +156,7 @@ export function findSlot(draft, state, ignoreId = null, assignedIds = []) {
   return best;
 }
 export function conflicts(booking,state){
-  if(booking.status==='cancelled')return [];
+  if(booking.status==='cancelled' || booking.assignmentSource==='wialon')return [];
   const reasons=[],deal=state.deals.find(d=>d.id===booking.dealId),ids=masterIds(booking),start=minutes(booking.actualStart);
   if(!ids.length)return [];
   for(const id of ids){

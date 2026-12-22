@@ -380,8 +380,7 @@ export function createPlanningService({ crm, store, managerIds = [], appUrl, wia
         booking.assignmentSource!=='wialon' || !booking.masterId)return {synced:false};
       try{
         const current=await crm.getDeal(booking.dealId,context,{includeProducts:false});
-        const issue=assignmentError(booking.masterId,{...booking,funnel:current.funnel},planningState(state),booking.id);
-        if(issue)throw new AppError(409,'MASTER_UNAVAILABLE',issue);
+        // The assignment is already confirmed by Logistics. Do not book it twice.
         await writeAssignment(current,state.masters.find(m=>m.id===booking.masterId),meta,context);
       }catch(error){
         // A missing entity can mean insufficient rights for this particular employee.

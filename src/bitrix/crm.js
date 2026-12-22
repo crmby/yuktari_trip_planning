@@ -18,7 +18,8 @@ function incompletePage(meta){
 }
 const label=value=>scalar(value).trim().replace(/\s+/g,' ').toLowerCase();
 export function assignmentMatches(deal,expected){
-  return !expected || (deal.stageId===expected.stageId && deal.assignedValue===expected.assignedValue);
+  return !expected || (deal.assignedValue===expected.assignedValue &&
+    (expected.stageId===undefined || deal.closed || deal.stageId===expected.stageId));
 }
 export function crmDate(value) {
   if (/^\d{4}-\d{2}-\d{2}$/.test(value || '')) return value;
@@ -176,6 +177,7 @@ export function createCrm(call, { routeIblockId = '', referenceStore } = {}) {
       id: requireId(deal.id), title: scalar(deal.title), contactId: requireId(contact.id), funnel: funnel.id, funnelName: funnel.name,
       contactUrl:'https://'+context.portal+'/crm/contact/details/'+requireId(contact.id)+'/',
       stageId:scalar(deal.stageId), assignedValue:scalar(deal[meta.masterField?.key]),
+      closed:['S','F'].includes(scalar(deal.stageSemanticId)) || ['Y','1','TRUE'].includes(scalar(deal.closed).toUpperCase()),
       type: Number(deal.companyId) > 0 ? 'company' : 'individual',
       client: [contact.lastName, contact.name, contact.secondName].filter(Boolean).join(' ') || scalar(deal.title),
       phone: scalar(contact.phone), address: scalar(c('address')).split('|')[0].trim() || ['city','street','house'].map(key=>scalar(contact[meta.fallback?.[key]])).filter(Boolean).join(', '), addressValue:scalar(c('address')), apartment: scalar(c('apartment')),
@@ -324,6 +326,8 @@ export function createCrm(call, { routeIblockId = '', referenceStore } = {}) {
   }
   async function assignment(deal,master,meta,context){
     const field=meta.masterField,value=masterValue(master,meta);
+    const fields={[field.key]:(field.multiple===true || field.multiple==='Y' || field.isMultiple===true)?[value]:value};
+    if(deal.closed)return {expected:{assignedValue:value},fields};
     const funnel=String(deal.funnel),name=assignmentStages[funnel];
     if(!name)throw new AppError(409,'UNKNOWN_FUNNEL','Для воронки не задан этап назначения.');
     const entity=funnel==='0'?'DEAL_STAGE':'DEAL_STAGE_'+funnel;
@@ -341,7 +345,7 @@ export function createCrm(call, { routeIblockId = '', referenceStore } = {}) {
     }
     if(ids.size!==1)throw new AppError(409,'STAGE_NOT_UNIQUE','Проверьте название и уникальность этапа «'+name+'» в воронке №'+funnel+'.');
     const stageId=[...ids][0];
-    return {expected:{stageId,assignedValue:value},fields:{stageId,[field.key]:(field.multiple===true || field.multiple==='Y' || field.isMultiple===true)?[value]:value}};
+    return {expected:{stageId,assignedValue:value},fields:{stageId,...fields}};
   }
   return { prepareProducts, calendarProducts, assignment, clearMaster, metadata, getDeal, getRaw, normalize, searchDeals, getDealsByIds, employees, employeeDirectory, writeFields, write, api };
 }

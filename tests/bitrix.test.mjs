@@ -809,6 +809,17 @@ test('календарь обрабатывает лишний курсор и �
    assert.equal(reads.length,kind==='full'?0:kind==='partial'?2:1);
  }
 });
+for(const stageSemanticId of ['S','F'])test('Назначение в закрытой сделке сохраняет этап '+stageSemanticId,async t=>{
+  const f=await setup(t);
+  const deal=f.deals.get('101');
+  Object.assign(deal,{stageSemanticId,stageId:'C6:CUSTOM_FINAL',categoryId:'6'});
+  const req={...await input(f),assignedMasterId:'m1'};
+  await f.service.save(req,context);
+  assert.equal(f.writes[1].body.ufCrm1553179535,'8');
+  assert.ok(!Object.hasOwn(f.writes[1].body,'stageId'));
+  assert.equal(deal.stageId,'C6:CUSTOM_FINAL');
+});
+
 for(const funnel of ['0','6','8','10'])test('назначение из формы по ID этапа воронки '+funnel,async t=>{
  const f=await setup(t);
  f.deals.get('101').categoryId=funnel;

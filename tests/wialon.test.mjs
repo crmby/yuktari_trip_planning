@@ -444,6 +444,20 @@ test('Неподтверждённое изменение скрыто до ус
   assert.equal((await f.service.calendar(edit.draft.date,null,context)).bookings.length,1);
 });
 
+test('Сделка закрылась после назначения Wialon, синхронизация меняет только мастера',async t=>{
+  const f=await lifecycle(t);
+  const saved=await f.service.save(await f.request(),context);
+  const order=f.remote[0];
+  Object.assign(order,{u:101,s:1});
+  order.p.r={id:52,vt:unixTime('2026-11-25','09:00')};
+  await f.integration.pull();
+  const deal=f.crm.deals.get('101');
+  Object.assign(deal,{closed:'Y',stageId:'WON'});
+  assert.equal((await f.service.syncAssignment(saved.booking.id,context)).synced,true);
+  assert.deepEqual(f.crm.writes.at(-1).body,{ufCrm1553179535:'101'});
+  assert.equal(deal.stageId,'WON');
+});
+
 async function lifecycle(t){
   const f=await setup(t),crm=fixture();
   await f.store.transaction(async(s,p)=>{s.bookings=[];s.wialonJobs=[];await p(s);});

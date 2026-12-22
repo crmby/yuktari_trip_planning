@@ -1,6 +1,6 @@
 import { randomInt } from 'node:crypto';
 import { createWialonClient, WialonError } from './client.js';
-import { bookingLabel, digest, orderPayload, orderMatches, orderDifferences, differenceLabels, candidates, mappedUnits, mergeCompatibility, COMPATIBILITY_FIELD, remoteAssignment, remoteReservations, candidateFields, unixTime, scheduledOrder } from './model.js';
+import { bookingLabel, digest, orderPayload, orderDifferences, differenceLabels, candidates, mappedUnits, mergeCompatibility, COMPATIBILITY_FIELD, remoteAssignment, remoteReservations, candidateFields, unixTime, scheduledOrder } from './model.js';
 
 const hasRoute=order=>Number(order?.p?.r?.id)>0;
 const inPlanning=order=>!hasRoute(order) && [0,'0'].includes(order.s) && [0,'0'].includes(order.u);
@@ -160,7 +160,7 @@ export function createWialonIntegration({config={},store,portal,client=createWia
       if(booking.wialon?.warning){show(booking,job);changed=true;}
       const blockingDifferences=differences.filter(field=>field!=='x' && field!=='y');
       // Assignment and its busy reservation do not depend on geocoder rounding
-      // or a point edited in Logistics. Keep export/readback verification strict.
+      // or a point edited in Logistics. Use the same rule after an import.
       if(!scheduled && blockingDifferences.length){
         if(['queued','sending'].includes(job.status))continue; // An explicit edit is waiting to be exported.
         const message='В Wialon отличаются поля: '+differenceLabels(blockingDifferences)+'. Проверьте заявку в Logistics.';
@@ -179,11 +179,12 @@ export function createWialonIntegration({config={},store,portal,client=createWia
         }
         job.routeUncertain=false;job.status='sending';changed=true;
       }
-      if(['sending','uncertain','sent'].includes(job.status) && booking.manualAssignment && booking.masterId && !hasRoute(order) && Number(order.s)<=1 && (!Number(order.u) || String(order.u)===String(state.masters.find(m=>m.id===booking.masterId)?.wialon))){
+      const recovered=job.code==='WIALON_IMPORT_UNCERTAIN' && !blockingDifferences.length && (planning || scheduled);
+      if((recovered || ['sending','uncertain','sent'].includes(job.status)) && booking.manualAssignment && booking.masterId && !hasRoute(order) && Number(order.s)<=1 && (!Number(order.u) || String(order.u)===String(state.masters.find(m=>m.id===booking.masterId)?.wialon))){
         job.status='queued';job.createUncertain=false;job.message='Назначаем маршрут в Wialon.';show(booking,job);changed=true;
         continue;
       }
-      if(['sending','uncertain'].includes(job.status) || job.code==='WIALON_ORDER_MISSING'){
+      if(recovered || ['sending','uncertain'].includes(job.status) || job.code==='WIALON_ORDER_MISSING'){
         job.exportedSignature=job.signature;job.createUncertain=false;job.status='sent';job.code='';job.message='Сохранение Wialon подтверждено чтением.';show(booking,job);changed=true;
       }
       if(job.status==='queued' && booking.manualAssignment && !hasRoute(order))continue;
@@ -345,8 +346,23 @@ export function createWialonIntegration({config={},store,portal,client=createWia
       if(booking.masterId){await createAssignedRoute(snapshot,booking,existing,Number(unitIds[0]));return;}
       if(existing)await client.call('order/update',{...snapshot.payload,id:Number(existing.id),uid:existing.uid,p:{...existing.p,...snapshot.payload.p},callMode:'update'});
       else await client.importOrder(config.resourceId,snapshot.payload);
-      const readback=(await client.orders(config.resourceId)).filter(o=>o.p?.cid===snapshot.label);
-      if(readback.length!==1 || !orderMatches(readback[0],snapshot.payload))throw new WialonError('WIALON_IMPORT_UNCERTAIN','Wialon не подтвердил заявку и требования чтением. Повторный импорт остановлен.');
+      let readback;
+      for(const delay of [0,350,900]){
+        if(delay)await new Promise(resolve=>setTimeout(resolve,delay));
+        readback=(await client.orders(config.resourceId)).filter(o=>o.p?.cid===snapshot.label);
+        if(readback.length>1)throw new WialonError('WIALON_DUPLICATE','Несколько заявок с одной меткой. Проверьте Logistics.');
+        const order=readback[0];
+        if(!order?.id || !order.uid)continue;
+        if(existing && (String(order.id)!==String(existing.id) || String(order.uid)!==String(existing.uid)))
+          throw new WialonError('WIALON_IDENTITY_CHANGED','Идентификаторы заявки Wialon изменились. Проверьте связь вручную.');
+        if(contentMatches(order,snapshot.payload))break;
+      }
+      const confirmed=readback[0];
+      if(!confirmed?.id || !confirmed.uid)throw new WialonError('WIALON_IMPORT_UNCERTAIN','Wialon пока не вернул подтверждение заявки. Проверка продолжится автоматически.');
+      if(!contentMatches(confirmed,snapshot.payload)){
+        const fields=orderDifferences(confirmed,snapshot.payload).filter(key=>key!=='x' && key!=='y');
+        throw new WialonError('WIALON_IMPORT_UNCERTAIN','Заявка №'+Number(confirmed.id)+' найдена. Отличаются поля: '+differenceLabels(fields)+'.');
+      }
       await change(id,version,job=>{job.status='sent';job.createUncertain=false;job.orderId=String(readback[0].id);job.orderUid=String(readback[0].uid);job.exportedSignature=job.signature;job.message='Заявка передана в Wialon. Выберите объекты и сохраните маршрут в Logistics.';job.code='';});
       await pull();
     }catch(error){
@@ -393,7 +409,7 @@ export function createWialonIntegration({config={},store,portal,client=createWia
   }
   async function availability(){
     await pull();const state=await store.read();
-    return {enabled,health,revision:state.revision,assignments:enabled?state.bookings.map(b=>({id:b.id,removalPending:Boolean(b.removedMasters?.length && b.syncState!=='pending'),removalWarning:b.removalWarning,crmAssignmentPending:Boolean(b.crmAssignmentPending),masterId:b.masterId,masterIds:b.masterIds,actualStart:b.actualStart,manualAssignment:b.manualAssignment,assignmentSource:b.assignmentSource,status:b.status,wialon:b.wialon})):[],reservations:enabled?[...(state.reservations || []),...state.bookings.filter(b=>b.status!=='cancelled' && b.masterIds?.length).map(b=>({id:'app-'+b.id,bookingId:b.id,masterIds:b.masterIds,date:b.date,actualStart:b.actualStart,duration:b.duration,status:'planned'}))]:[]};
+    return {enabled,health,revision:state.revision,assignments:enabled?state.bookings.map(b=>({id:b.id,awaitingExport:Boolean(b.awaitingExport),removalPending:Boolean(b.removedMasters?.length && b.syncState!=='pending'),removalWarning:b.removalWarning,crmAssignmentPending:Boolean(b.crmAssignmentPending),masterId:b.masterId,masterIds:b.masterIds,actualStart:b.actualStart,manualAssignment:b.manualAssignment,assignmentSource:b.assignmentSource,status:b.status,wialon:b.wialon})):[],reservations:enabled?[...(state.reservations || []),...state.bookings.filter(b=>b.status!=='cancelled' && b.masterIds?.length).map(b=>({id:'app-'+b.id,bookingId:b.id,masterIds:b.masterIds,date:b.date,actualStart:b.actualStart,duration:b.duration,status:'planned'}))]:[]};
   }
   async function listUnits(){configured();return (await client.units()).map(u=>({id:String(u.id),name:String(u.nm || '')}));}
   async function retry(id){

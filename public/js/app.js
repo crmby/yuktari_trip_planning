@@ -68,6 +68,15 @@ async function refreshWialon(){
       for(const row of data.assignments){
         if(!row.crmAssignmentPending && !row.removalPending){assignmentRetries.delete(row.id);assignmentWarnings.delete(row.id);}
         const booking=state.bookings.find(b=>b.id===row.id);
+        const notice=$('#booking-notice');
+        if(!bookingSaving && row.id===editingBooking && notice.dataset.exportId===row.id &&
+           row.awaitingExport===false && row.wialon?.status==='sent' && row.wialon.orderId){
+          delete notice.dataset.exportId;
+          notice.className='notice';
+          notice.textContent='Выезд сохранён. Wialon подтвердил заявку №'+row.wialon.orderId+'.';
+          notice.hidden=false;
+          tripUpdates?.postMessage('changed');
+        }
         if(booking)Object.assign(booking,row,{removalWarning:row.removalWarning || assignmentWarnings.get(row.id)});
       }
     }
@@ -368,7 +377,7 @@ async function cancelFromSheet(id){
 }
 function fillBooking(values) {
   formReassigning=false;
-  if(!bookingSaving)$('#booking-notice').hidden=true;
+  if(!bookingSaving){$('#booking-notice').hidden=true;delete $('#booking-notice').dataset.exportId;}
   values={...values,address:normalizeHouse(values.address)};
   form.reset();
   $('#address-map-panel').hidden=true;
@@ -574,6 +583,7 @@ field('address').addEventListener('change',()=>{field('address').value=normalize
 form.addEventListener('submit', async event => {
   event.preventDefault();if(bookingSaving)return; $('#booking-notice').hidden=true;field('address').value=normalizeHouse(field('address').value); const draft = draftFromForm();
   bookingSaving=true;$('#save-booking').disabled=true;
+  delete $('#booking-notice').dataset.exportId;
   try {
     if(wialonBlocked()){notify('Не удалось перенести в Wialon. Причина: '+wialonMessage,true);return;}
     if (await commit(next => {
@@ -756,6 +766,7 @@ async function commitLive(change,message) {
       mergeDeal(result); pendingSync = null;
       if(result.booking?.awaitingExport){
         editingBooking=result.booking.id;
+        $('#booking-notice').dataset.exportId=editingBooking;
         $('#save-booking').textContent='Сохранить изменения';
         renderAll();
         notify('Не удалось перенести в Wialon. Причина: '+(result.exportError || result.booking.wialon?.message || 'Нет подтверждения.')+' Данные CRM сохранены.',true);

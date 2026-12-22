@@ -364,6 +364,38 @@ test('Wialon: удалённая удалённо заявка не создаё
   const f=await setup(t);await f.integration.flush();f.remote.length=0;
   await f.store.transaction(async(s,p)=>{f.integration.invalidate(s);await p(s);});await f.integration.flush();assert.equal(f.calls.filter(v=>v==='import').length,1);assert.equal((await f.store.read()).wialonJobs[0].code,'WIALON_ORDER_MISSING');
 });
+test('Заявка видна со второго чтения с другой геоточкой, повторного импорта нет',async t=>{
+  const f=await lifecycle(t),orders=f.client.orders;
+  let delayed=true;
+  f.client.orders=async()=>{
+    if(f.remote.length && delayed){delayed=false;f.remote[0].x+=0.01;return [];}
+    return orders();
+  };
+  const result=await f.service.save(await f.request(),context);
+  assert.equal(result.exportError,undefined);
+  assert.equal(result.booking.awaitingExport,false);
+  assert.equal(f.calls.filter(c=>c==='import').length,1);
+  assert.equal((await f.service.calendar(result.booking.date,null,context)).bookings.length,1);
+});
+
+test('Фоновое чтение снимает прежнюю ошибку импорта без записи в Logistics',async t=>{
+  const f=await lifecycle(t);
+  const result=await f.service.save(await f.request(),context);
+  await f.store.transaction(async(s,persist)=>{
+    Object.assign(s.wialonJobs[0],{status:'blocked',code:'WIALON_IMPORT_UNCERTAIN'});
+    s.bookings[0].awaitingExport=true;
+    await persist(s);
+  });
+  f.remote[0].y+=0.01;
+  const writes=f.calls.filter(c=>c!=='orders').length;
+  const [row]=(await f.integration.availability()).assignments;
+  assert.equal(row.awaitingExport,false);
+  assert.equal(row.wialon.status,'sent');
+  assert.equal(row.wialon.code,'');
+  assert.equal(row.wialon.orderId,result.booking.wialon.orderId);
+  assert.equal(f.calls.filter(c=>c!=='orders').length,writes);
+});
+
 test('Маршрутный лист публикует запись только после чтения созданной заявки Wialon',async t=>{
   const f=await lifecycle(t);
   const request=await f.request();

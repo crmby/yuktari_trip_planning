@@ -92,7 +92,7 @@ try {
       runtime: 'node20', install: 'cd /opt/app && npm ci --omit=dev',
       start: 'cd /opt/app && node src/server.js', port: '3000', cleanDeploy: 'true',
       displayName: 'Планирование выездов', description: 'Планирование выездов сотрудников Юктари',
-      changelog: process.env.DEPLOY_CHANGELOG || 'При синхронизации мастера закрытые сделки сохраняют свой этап. Для открытых сделок переход на этап назначения работает как прежде.',
+      changelog: process.env.DEPLOY_CHANGELOG || 'Добавили раздел «Кладовщики» и одноимённую роль. Можно выбрать период, посмотреть назначенные выезды и подготовить предпросмотр отгрузки.',
       env: JSON.stringify(runtimeEnv), dataDirs: JSON.stringify([dataDir]),
     })) form.set(name, value);
     if (catalogChoice !== undefined) form.set('showInBitrix24',String(catalogChoice));

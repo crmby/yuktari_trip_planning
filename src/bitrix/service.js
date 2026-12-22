@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import {warehouseEligible,warehouseRows} from '../../public/js/warehouse.js';
 import {normalizeHouse} from '../../public/js/planner.js';
 import { AppError, requireId } from './errors.js';
 import { calendarBase, reserveGroups, workingHours, addressPoint, findSlot, validateDraft, minutes, time, validDate, masterIds, migrateMaster,assignmentError } from '../../public/js/planner.js';
@@ -7,6 +8,11 @@ import { assignmentMatches, DEAL_PAGE_SIZE } from './crm.js';
 
 const crmProperties = ['address', 'apartment', 'date', 'windowStart', 'windowEnd', 'comment', 'installationDate'];
 const properties = [...crmProperties, 'route', 'duration'];
+function serviceItems(deal){
+  if(deal.productsUnavailable || deal.productsPending || !Array.isArray(deal.products))return;
+  return deal.products.map(({name,quantity})=>({name,quantity}));
+}
+
 function cleanDraft(input) {
   const draft = { dealId: requireId(input?.dealId, 'сделки'), city: '', region: '', district: '', lat: '', lon: '', special: false, status: 'planned' };
   for (const property of properties) draft[property] = property === 'duration' ? Number(input[property]) : String(input[property] ?? '').trim();
@@ -93,6 +99,26 @@ export function createPlanningService({ crm, store, managerIds = [], appUrl, wia
     }
     await persist(state);
   }
+  // Заполняем услуги из уже загруженных данных листа, включая старые выезды.
+  async function rememberServices(deals,bookings){
+    const byDeal=new Map(deals.map(d=>[d.id,serviceItems(d)]));
+    const changes=new Map();
+    for(const b of bookings){
+      const items=byDeal.get(b.dealId);
+      if(items && JSON.stringify(items)!==JSON.stringify(b.services))changes.set(b.id,{items,previous:b.services});
+    }
+    if(!changes.size)return;
+    await store.transaction(async(state,persist)=>{
+      let changed=false;
+      for(const b of state.bookings){
+        const change=changes.get(b.id);
+        if(!change || JSON.stringify(b.services)!==JSON.stringify(change.previous))continue;
+        b.services=change.items;
+        changed=true;
+      }
+      if(changed)await persist(state);
+    });
+  }
   async function rememberFunnels(deals){
     if(!wialon?.enabled)return;
     const byId=new Map(deals.map(deal=>[deal.id,String(deal.funnel)]));
@@ -112,13 +138,14 @@ export function createPlanningService({ crm, store, managerIds = [], appUrl, wia
     else if(path==='/api/access' || path==='/api/settings' || path==='/api/employees' || path==='/api/placement' || path.startsWith('/api/masters/'))requireAdmin(access);
     else if(path.endsWith('/cancel'))requireSection(access,'sheet');
     else if(path==='/api/calendar')requireSection(access,'sheet');
+    else if(path==='/api/warehouse')requireSection(access,'warehouse');
     else if(path==='/api/bookings' || path.endsWith('/assign') || path.endsWith('/sync-assignment'))requireSection(access,'sheet','booking');
     else requireSection(access,'booking');
     return {...context,appAccess:access};
   }
   async function bootstrap(context,{refresh=false}={}) {
     const appAccess=await permissions(context);
-    if(!appAccess.sections.length)return {mode:'bitrix',portal:context.portal,user:{id:context.id,name:context.name,isAdmin:context.isAdmin},appAccess,canManage:false,state:{schema:2,revision:0,mode:'bitrix',funnelOptions:[],routeOptions:[],masters:[],groups:[],bookings:[],deals:[],audit:[]}};
+    if(!appAccess.sections.some(section=>section!=='warehouse'))return {mode:'bitrix',portal:context.portal,user:{id:context.id,name:context.name,isAdmin:context.isAdmin},appAccess,canManage:false,state:{schema:2,revision:0,mode:'bitrix',funnelOptions:[],routeOptions:[],masters:[],groups:[],bookings:[],deals:[],audit:[]}};
     const meta = await crm.metadata(context,{refresh});
     let warning='';
     if(refresh && appAccess.role==='admin')try{await crm.employeeDirectory(context,{refresh:true});}catch(error){warning=error instanceof AppError ? error.message : 'Не удалось обновить список сотрудников.';}
@@ -143,6 +170,19 @@ export function createPlanningService({ crm, store, managerIds = [], appUrl, wia
       confirmedOperationIds:saved.operations.filter(op=>op.dealId===item.id && op.userId===context.id && op.status==='done').map(op=>op.id),
       pendingOperation:pending ? {operationId:pending.id,dealId:pending.dealId,cancel:pending.cancel} : null };
   }
+  async function warehouse(from,to,after,context){
+    const state=await store.read();
+    requireSection(accessFor(context,state),'warehouse');
+    if(!validDate(from) || !validDate(to) || from>to || (after && !/^[1-9]\d{0,14}$/.test(after)))
+      throw new AppError(400,'INVALID_PERIOD','Проверьте начало и конец периода.');
+    const pending=[...new Set(state.bookings.filter(b=>warehouseEligible(b,from,to) && Number(b.dealId)>Number(after || 0))
+      .map(b=>b.dealId))].sort((a,b)=>Number(a)-Number(b));
+    const batch=pending.slice(0,DEAL_PAGE_SIZE);
+    if(!batch.length)return {rows:[],next:null,unavailable:0};
+    const selected=new Set(batch);
+    const rows=warehouseRows(state.bookings.filter(b=>selected.has(b.dealId)),state.masters,null,from,to);
+    return {rows,next:pending.length>batch.length?batch.at(-1):null};
+  }
   async function calendar(date, cursor, context,{summary=false,refresh=false}={}) {
     // The sheet receives Wialon changes separately. Admission still checks live availability.
     if(!summary)await wialon?.pull().catch(()=>{});
@@ -159,7 +199,8 @@ export function createPlanningService({ crm, store, managerIds = [], appUrl, wia
     const defer=summary && !saved.operations.some(op=>op.status!=='done' && ids.includes(op.dealId));
     const {routes:routeOptions,...page}=await crm.getDealsByIds(ids,context,{includeProducts:!defer});
     if(defer)crm.prepareProducts(page.deals,context,refresh);
-    await rememberFunnels(page.deals);if(wialon?.enabled)saved=await store.read();
+    await rememberServices(page.deals,selected);
+    await rememberFunnels(page.deals);saved=await store.read();
     const next=scheduled.length>DEAL_PAGE_SIZE?'0:'+selected.at(-1).dealId:null;
     const confirmed=defer?[]:saved.operations.filter(op=>op.userId===context.id && op.status!=='done' && page.deals.some(deal=>deal.id===op.dealId && deal.contactId===op.contactId && matches(deal,op.draft,op.assignment)));
     if(confirmed.length)saved=await store.transaction(async(state,persist)=>{
@@ -169,7 +210,7 @@ export function createPlanningService({ crm, store, managerIds = [], appUrl, wia
     });
     wialon?.kick();
     const byDeal=new Map(saved.bookings.map(booking=>[booking.dealId,booking]));
-    return { ...page,next,bookings:page.deals.map(deal=>recalculateCandidates(visibleRecord(deal,saved,byDeal.get(deal.id)),deal,{...planningState(saved),routeOptions})).filter(b=>b && !b.awaitingExport),revision:saved.revision };
+    return { ...page,next,rememberServices:items=>rememberServices(items,selected),bookings:page.deals.map(deal=>recalculateCandidates(visibleRecord(deal,saved,byDeal.get(deal.id)),deal,{...planningState(saved),routeOptions})).filter(b=>b && !b.awaitingExport),revision:saved.revision };
   }
   async function save(input, context) {
     requireSection(await permissions(context),input.cancel?'sheet':'booking');
@@ -211,7 +252,7 @@ export function createPlanningService({ crm, store, managerIds = [], appUrl, wia
       if(!cancelling)for(const id of assigned){const issue=assignmentError(id,{...draft,actualStart:slot.actualStart},planning,old?.id);if(issue)throw new AppError(409,'MASTER_UNAVAILABLE',issue);}
       const changedMaster=assigned[0] && (newLifecycle || old?.masterId!==assigned[0] || old?.crmAssignmentPending);
       const change=!cancelling && changedMaster ? await crm.assignment(current,state.masters.find(m=>m.id===assigned[0]),meta,context) : null;
-      const booking = { ...draft, ...slot,manualAssignment:!cancelling && (input.assignedMasterId!==undefined ? Boolean(input.assignedMasterId) : old?.manualAssignment===true && old?.status!=='cancelled'),candidateIds:cancelling?old?.candidateIds || []:slot.masterIds,masterIds:assigned,masterId:assigned[0] || '', id: newLifecycle?randomUUID():old?.id || randomUUID(), syncState: 'pending', updatedBy: context.id };
+      const booking = { ...draft, ...slot,services:serviceItems(current),manualAssignment:!cancelling && (input.assignedMasterId!==undefined ? Boolean(input.assignedMasterId) : old?.manualAssignment===true && old?.status!=='cancelled'),candidateIds:cancelling?old?.candidateIds || []:slot.masterIds,masterIds:assigned,masterId:assigned[0] || '', id: newLifecycle?randomUUID():old?.id || randomUUID(), syncState: 'pending', updatedBy: context.id };
       if(wialon?.enabled && !cancelling)booking.awaitingExport=true;
       if(old && !newLifecycle){
         if(old.removedMasters?.length)booking.removedMasters=[...old.removedMasters];
@@ -237,6 +278,7 @@ export function createPlanningService({ crm, store, managerIds = [], appUrl, wia
         await crm.write(draft.dealId, current.contactId, fields, context);
         const actual = await crm.getDeal(draft.dealId, context);
         if (actual.contactId !== current.contactId || !matches(actual, writeDraft, operation.assignment)) throw new AppError(502, 'CRM_READBACK_MISMATCH', 'CRM не подтвердила все сохранённые значения. Проверьте результат в сделке и контакте.');
+        booking.services=serviceItems(actual) ?? booking.services;
         booking.syncState = 'synced'; if (cancelling) booking.status = 'cancelled'; operation.status = 'done';
         wialon?.invalidate(state);
         wialon?.capture(state,booking,actual);
@@ -476,10 +518,10 @@ export function createPlanningService({ crm, store, managerIds = [], appUrl, wia
     const entries=[];
     for(const row of input.entries){
       const userId=requireId(row.userId,'сотрудника');
-      if(!['admin','master'].includes(row.role) || !Array.isArray(row.sections) || row.sections.some(s=>!MASTER_SECTIONS.includes(s)))throw new AppError(400,'INVALID_ACCESS','Проверьте роль и разделы сотрудника.');
+      if(!['admin','master','storekeeper'].includes(row.role) || !Array.isArray(row.sections) || row.sections.some(s=>!MASTER_SECTIONS.includes(s)))throw new AppError(400,'INVALID_ACCESS','Проверьте роль и разделы сотрудника.');
       const employee=(await crm.api('/users/'+userId,context)).data;
       if(!employee || employee.active===false)throw new AppError(400,'EMPLOYEE_INACTIVE','Выберите активного сотрудника Битрикс24.');
-      entries.push({userId,role:row.role,sections:row.role==='master'?[...new Set(row.sections)]:[],name:[employee.lastName,employee.name,employee.secondName].filter(Boolean).join(' ')});
+      entries.push({userId,role:row.role,sections:row.role==='admin'?[]:[...new Set(row.sections)],name:[employee.lastName,employee.name,employee.secondName].filter(Boolean).join(' ')});
     }
     if(new Set(entries.map(r=>r.userId)).size!==entries.length)throw new AppError(400,'DUPLICATE_ACCESS','Сотрудник указан повторно.');
     return store.transaction(async(state,persist)=>{
@@ -517,5 +559,5 @@ export function createPlanningService({ crm, store, managerIds = [], appUrl, wia
     if(current.contactId!==operation.contactId)throw new AppError(409,'CRM_CHANGED','Контакт сделки изменён. Загрузите актуальные данные.');
     return { draft:operation.draft, cancel:operation.cancel };
   }
-  return { permissions, authorize,accessList,saveAccess,updateCalendar,deleteMaster,assignMaster,syncAssignment,cancelBooking, bootstrap, deal, calendar, save, reconcile, pending, settings, placement, canManage };
+  return { permissions, authorize,accessList,saveAccess,updateCalendar,deleteMaster,assignMaster,syncAssignment,cancelBooking, bootstrap, deal, calendar, warehouse, save, reconcile, pending, settings, placement, canManage };
 }

@@ -1,3 +1,4 @@
+import {setupWarehouse} from './warehouse.js';
 import {setupFilters,selectedValues,matchesFilter,timeGroups} from './sheet.js';
 import {normalizeHouse} from './planner.js';
 import {addressPoint,setupMaps,locality} from './maps.js';
@@ -55,6 +56,7 @@ async function syncNextAssignment(rows){
   }finally{syncingAssignment=false;}
 }
 async function refreshWialon(){
+  if(currentView==='warehouse')return;
   if(!live || !runtimeInfo.wialon?.enabled || runtimeInfo.error || wialonChecking || !canView('booking') && !canView('sheet'))return;
   wialonChecking=true;
   try{
@@ -160,14 +162,15 @@ function renderSelectors(selectedDealId = contextId || field('dealId').value) {
 function canView(section){return section==='access' ? live && runtimeInfo.appAccess?.role==='admin' : !live || (runtimeInfo.appAccess?.sections || []).includes(section);}
 function applyAccess(){
   document.querySelectorAll('[data-view]').forEach(button=>button.hidden=!canView(button.dataset.view));
-  $('#refresh-references').hidden=live && !(runtimeInfo.appAccess?.sections.length);
-  const allowed=['sheet','booking','masters','schedule','access'].filter(canView);
+  $('#refresh-references').hidden=live && !runtimeInfo.appAccess?.sections.some(section=>section!=='warehouse');
+  const allowed=['sheet','booking','masters','schedule','warehouse','access'].filter(canView);
   if(!allowed.length){document.querySelectorAll('.view').forEach(el=>el.hidden=true);notify('Доступ не назначен. Обратитесь к администратору портала.');return;}
   if(!canView(currentView))showView(allowed[0]);
 }
 function showView(name) {
-  if (!['sheet', 'booking', 'masters', 'schedule','access'].includes(name) || !canView(name)) return;
+  if (!['sheet', 'booking', 'masters', 'schedule','warehouse','access'].includes(name) || !canView(name)) return;
   currentView = name;
+  if(name==='warehouse' && !runtimeInfo.loading && !runtimeInfo.error)void warehouse.open();
   document.querySelectorAll('.view').forEach(view => view.hidden = view.id !== `view-${name}`);
   document.querySelectorAll('.main-nav button').forEach(button => {
     if (button.dataset.view === name) button.setAttribute('aria-current', 'page'); else button.removeAttribute('aria-current');
@@ -452,7 +455,8 @@ $('#master-form').addEventListener('change',syncMasterChecks);
 let bookingSaving=false;
 let accessEntries=[],accessRevision=0,accessLoading=false,accessReady=false;
 const removedAccess=new Map();
-const sectionLabels={sheet:'Маршрутный лист',booking:'Запись из сделки',schedule:'Графики',masters:'Мастера'};
+const sectionLabels={sheet:'Маршрутный лист',booking:'Запись из сделки',schedule:'Графики',masters:'Мастера',warehouse:'Кладовщики'};
+const masterDefaults=()=>Object.keys(sectionLabels).filter(id=>id!=='warehouse');
 function accessHelp(admin){
   return admin ? 'Если снять галочку, роль сменится на «Мастер» и доступ к настройкам отключится после сохранения.'
     : 'Доступны отмеченные разделы. Настройки доступны администратору приложения.';
@@ -460,7 +464,7 @@ function accessHelp(admin){
 function renderAccess(){
   $('#access-list').innerHTML=accessEntries.length ? accessEntries.map(row=>{
     const name=escape(row.name || 'Сотрудник №'+row.userId),admin=row.role==='admin';
-    return '<article class="access-row" data-access-user="'+escape(row.userId)+'"><div><h3>'+name+'</h3><button type="button" class="button danger small" data-remove-access>Удалить из прав</button></div><label>Роль<select aria-label="Роль — '+name+'" data-access-role><option value="admin" '+(admin?'selected':'')+'>Админ</option><option value="master" '+(!admin?'selected':'')+'>Мастер</option></select></label><fieldset><legend>Доступные разделы</legend><div class="access-sections">'+Object.entries(sectionLabels).map(([id,label])=>'<label class="check"><input type="checkbox" value="'+id+'" '+(admin || row.sections.includes(id)?'checked':'')+'>'+label+'</label>').join('')+'</div><p class="field-help" data-access-help>'+accessHelp(admin)+'</p></fieldset></article>';
+    return '<article class="access-row" data-access-user="'+escape(row.userId)+'"><div><h3>'+name+'</h3><button type="button" class="button danger small" data-remove-access>Удалить из прав</button></div><label>Роль<select aria-label="Роль — '+name+'" data-access-role><option value="admin" '+(admin?'selected':'')+'>Админ</option><option value="master" '+(row.role==='master'?'selected':'')+'>Мастер</option><option value="storekeeper" '+(row.role==='storekeeper'?'selected':'')+'>Кладовщик</option></select></label><fieldset><legend>Доступные разделы</legend><div class="access-sections">'+Object.entries(sectionLabels).map(([id,label])=>'<label class="check"><input type="checkbox" value="'+id+'" '+(admin || row.sections.includes(id)?'checked':'')+'>'+label+'</label>').join('')+'</div><p class="field-help" data-access-help>'+accessHelp(admin)+'</p></fieldset></article>';
   }).join('') : '<p class="muted">Добавьте сотрудника Битрикс24, чтобы настроить его права.</p>';
   $('#save-access').disabled=accessLoading || !accessReady;
 }
@@ -483,6 +487,8 @@ $('#access-list').addEventListener('change',event=>{
     row.querySelector('[data-access-role]').value=entry.role;
   }else if(event.target.matches('[data-access-role]')){
     entry.role=event.target.value;
+    if(entry.role==='storekeeper')entry.sections=['warehouse'];
+    if(entry.role==='master')entry.sections=masterDefaults();
   }else return;
   const admin=entry.role==='admin';
   row.querySelectorAll('input[type="checkbox"]').forEach(box=>{
@@ -511,7 +517,7 @@ async function persistAccess(entries){
 $('#access-form').addEventListener('submit',async event=>{
   event.preventDefault();
   if(!accessReady || accessLoading)return;
-  await persistAccess(accessEntries.map(({userId,role,sections})=>({userId,role,sections:role==='master'?sections:[]})));
+  await persistAccess(accessEntries.map(({userId,role,sections})=>({userId,role,sections:role==='admin'?[]:sections})));
 });
 function syncMasterSource(){
   const manual=$('#master-source').value==='manual';
@@ -928,10 +934,15 @@ $('#retry-connection').addEventListener('click', () => initializeRuntime());
 createPicker($('#deal-search'),$('#booking-deal'));
 createPicker($('#employee-search'),$('#master-employee'));
 const showAddressMap=setupMaps({field,notify,escape,masterNames,state:()=>state,api,live:()=>live});
+const warehouse=setupWarehouse({api,live:()=>live,state:()=>state,escape});
 const scheduleUI=setupSchedule({saveCalendar,state:()=>state,canManage:()=>!live || Boolean(runtimeInfo.canManage),routeOptions,notify,escape,dateLabel});
 renderAll(); resetBooking();
 loadingSheet(true);
 void initializeRuntime();
+function refreshWarehouse(){
+  if(live && currentView==='warehouse' && !runtimeInfo.error && !runtimeInfo.loading && document.visibilityState==='visible' && !document.querySelector('dialog[open]'))void warehouse.refresh();
+}
+setInterval(refreshWarehouse,15000);
 setInterval(() => { if (live && currentView === 'sheet' && document.visibilityState==='visible' && !calendarLoading && !document.querySelector('dialog[open]')) loadLiveCalendar(); }, 15000);
 setInterval(()=>{if(document.visibilityState==='visible')void refreshWialon();},2000);
 // Active forms also need Gateway requests; calendar refresh only covers the sheet.
@@ -954,7 +965,7 @@ setInterval(async()=>{
   finally{checkingSave=false;}
 },5000);
 const tripUpdates=typeof BroadcastChannel==='function'?new BroadcastChannel('yuktari-trip-updates'):null;
-function refreshVisible(){if(live && currentView==='sheet' && document.visibilityState==='visible' && !calendarLoading)void loadLiveCalendar();}
+function refreshVisible(){refreshWarehouse();if(live && currentView==='sheet' && document.visibilityState==='visible' && !calendarLoading)void loadLiveCalendar();}
 tripUpdates?.addEventListener('message',refreshVisible);
 window.addEventListener('focus',refreshVisible);
 document.addEventListener('visibilitychange',refreshVisible);
@@ -972,7 +983,7 @@ $('#access-employee-search').addEventListener('focus',async()=>{
 $('#add-access-employee').addEventListener('click',()=>{
   const select=$('#access-employee'),userId=select.value;
   if(!accessReady || accessLoading || !userId || accessEntries.some(row=>row.userId===userId)){notify('Выберите нового сотрудника Битрикс24.',true);return;}
-  accessEntries.unshift(removedAccess.get(userId) || {userId,name:select.selectedOptions[0].textContent,role:'master',sections:Object.keys(sectionLabels)});
+  accessEntries.unshift(removedAccess.get(userId) || {userId,name:select.selectedOptions[0].textContent,role:'master',sections:masterDefaults()});
   removedAccess.delete(userId);
   select.value='';$('#access-employee-search').value='';renderAccess();
 });

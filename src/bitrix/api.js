@@ -56,6 +56,9 @@ export function createBitrixApi(config, dependencies = {}) {
       else if (req.method === 'GET' && url.pathname === '/api/bootstrap') result = await service.bootstrap(context,{refresh:url.searchParams.get('refresh')==='1'});
       else if (req.method === 'GET' && url.pathname === '/api/deals') result = await crm.searchDeals(url.searchParams.get('q'), context);
       else if (req.method === 'GET' && /^\/api\/deals\/[1-9]\d*$/.test(url.pathname)) result = await service.deal(url.pathname.split('/').at(-1), context);
+      else if(req.method==='GET' && url.pathname==='/api/warehouse'){
+        result=await service.warehouse(url.searchParams.get('from'),url.searchParams.get('to'),url.searchParams.get('after'),context);
+      }
       else if (req.method === 'GET' && url.pathname === '/api/calendar'){
         const view=url.searchParams.get('view');
         const summary=view==='map' || view==='sheet' && req.headers['x-planner-async']==='1';
@@ -68,6 +71,7 @@ export function createBitrixApi(config, dependencies = {}) {
               try{
                 await guard();
                 const data=await crm.calendarProducts(pending,{...context,...opts});
+                await result.rememberServices(data);
                 return {status:200,body:{success:true,data},guard};
               }catch(error){return failure(error);}
             },{deferred:true});

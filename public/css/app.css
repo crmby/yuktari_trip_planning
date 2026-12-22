@@ -78,3 +78,15 @@ input[type=search]::-webkit-search-cancel-button{appearance:none;width:12px;heig
 @keyframes drive-loop{to{transform:rotate(360deg)}}
 @media(prefers-reduced-motion:reduce){.drive{animation:none}}
 @media(max-width:500px){#view-sheet .filters{grid-template-columns:1fr}.sheet-options{width:100%}}
+
+.warehouse-period{display:flex;align-items:end;flex-wrap:wrap;gap:12px;padding:18px;margin-bottom:18px}
+.warehouse-period label{flex:0 1 190px}
+.warehouse-table{width:100%;min-width:720px;border-collapse:collapse}
+.warehouse-table :is(td,th){text-align:left;vertical-align:top;padding:15px 18px;border-bottom:1px solid #e6eaed}
+.warehouse-table th{color:#64748b;background:#fafbfc;font-weight:500}
+.warehouse-table td:first-child{white-space:nowrap}
+.warehouse-table td div+div,#shipment-items div+div{margin-top:5px}
+#view-warehouse .table-scroll{overflow:auto}
+#shipment-preview{width:min(540px,94vw);max-height:85vh;overflow:auto}
+#shipment-items h3,#shipment-preview button{margin-top:18px}
+@media(max-width:540px){.warehouse-period label{flex:1 1 130px}}

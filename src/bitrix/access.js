@@ -1,10 +1,11 @@
 import { AppError } from './errors.js';
 
-export const SECTIONS=['sheet','booking','masters','schedule'];
-export const MASTER_SECTIONS=['sheet','booking','schedule','masters'];
+export const SECTIONS=['sheet','booking','masters','schedule','warehouse'];
+const DEFAULT_MASTER_SECTIONS=['sheet','booking','schedule','masters'];
+export const MASTER_SECTIONS=[...DEFAULT_MASTER_SECTIONS,'warehouse'];
 const linkedMasters=state=>(state.masters || []).filter(master=>!master.deletedAt && master.source!=='manual' && master.bitrixUserId);
 export function accessRows(state){
-  const rows=new Map(linkedMasters(state).map(master=>[master.bitrixUserId,{userId:master.bitrixUserId,name:master.name,role:'master',sections:[...MASTER_SECTIONS]}]));
+  const rows=new Map(linkedMasters(state).map(master=>[master.bitrixUserId,{userId:master.bitrixUserId,name:master.name,role:'master',sections:[...DEFAULT_MASTER_SECTIONS]}]));
   for(const entry of state.access || []){
     if(entry.role==='none'){rows.delete(entry.userId);continue;}
     const sections=entry.role==='admin'?[...MASTER_SECTIONS]:MASTER_SECTIONS.filter(id=>entry.sections?.includes(id));
@@ -23,8 +24,8 @@ export function accessFor(context,state){
   if(context.isAdmin)return {role:'admin',sections:[...SECTIONS],portalAdmin:true};
   const entry=(state.access || []).find(row=>row.userId===context.id);
   if(entry?.role==='admin')return {role:'admin',sections:[...SECTIONS],portalAdmin:false};
-  if(entry?.role==='master')return {role:'master',sections:MASTER_SECTIONS.filter(section=>entry.sections?.includes(section)),portalAdmin:false};
-  if(!entry && linkedMasters(state).some(master=>master.bitrixUserId===context.id))return {role:'master',sections:[...MASTER_SECTIONS],portalAdmin:false};
+  if(['master','storekeeper'].includes(entry?.role))return {role:entry.role,sections:MASTER_SECTIONS.filter(section=>entry.sections?.includes(section)),portalAdmin:false};
+  if(!entry && linkedMasters(state).some(master=>master.bitrixUserId===context.id))return {role:'master',sections:[...DEFAULT_MASTER_SECTIONS],portalAdmin:false};
   return {role:'none',sections:[],portalAdmin:false};
 }
 export function requireSection(access,...sections){

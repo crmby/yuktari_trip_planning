@@ -13,6 +13,7 @@ const assets = new Map([
   ['/vendor/leaflet/leaflet.css', ['vendor/leaflet/leaflet.css', 'text/css; charset=utf-8']],
   ['/js/app.js', ['js/app.js', 'text/javascript; charset=utf-8']],
   ['/js/sheet.js', ['js/sheet.js', 'text/javascript; charset=utf-8']],
+  ['/js/warehouse.js', ['js/warehouse.js', 'text/javascript; charset=utf-8']],
   ['/js/schedule.js', ['js/schedule.js', 'text/javascript; charset=utf-8']],
   ['/js/planner.js', ['js/planner.js', 'text/javascript; charset=utf-8']],
   ['/js/bridge.js', ['js/bridge.js', 'text/javascript; charset=utf-8']],

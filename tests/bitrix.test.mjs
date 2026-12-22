@@ -986,3 +986,64 @@ test('лист отдаёт строки до услуг, изолирует с�
  await load('read-jobs/'+refresh.productsJob);assert.equal(products,2);
  assert.equal((await load(path.replace('sheet','map'))).productsJob,undefined);
 });
+
+test('кладовщик видит только назначенные выезды за период с услугами без цен',async t=>{
+  const f=await setup(t),actor={...context,id:'33',isAdmin:false};
+  const get=()=>f.service.warehouse('2026-11-25','2026-11-26',null,actor);
+  await assert.rejects(get(),{code:'SECTION_FORBIDDEN'});
+  await f.service.saveAccess({revision:(await f.store.read()).revision,entries:[
+    {userId:'33',role:'storekeeper',sections:['warehouse']}
+  ]},context);
+  const info=await f.service.bootstrap(actor);
+  assert.equal(info.appAccess.role,'storekeeper');
+  assert.deepEqual(info.appAccess.sections,['warehouse']);
+  assert.deepEqual(info.state.masters,[]);
+  await f.service.authorize(actor,'/api/warehouse');
+  await assert.rejects(f.service.authorize(actor,'/api/calendar'),{code:'SECTION_FORBIDDEN'});
+  await assert.rejects(f.service.warehouse('2026-11-26','2026-11-25',null,actor));
+  await f.store.transaction(async(state,persist)=>{
+    const row={id:'a',dealId:'101',services:[{name:'Услуга 1',quantity:2,price:35}],address:'Адрес',masterIds:['m1'],date:'2026-11-25',actualStart:'09:30',status:'planned',syncState:'synced'};
+    state.bookings=[row,{...row,id:'b',dealId:'102',date:'2026-11-26'},
+      {...row,id:'c',masterIds:[]},{...row,id:'d',status:'cancelled'},
+      {...row,id:'e',date:'2026-11-27'},{...row,id:'f',awaitingExport:true}];
+    await persist(state);
+  });
+  f.crm.getDealsByIds=()=>assert.fail('Запрос к CRM из вкладки кладовщика');
+  const result=await get();
+  assert.deepEqual(result.rows.map(row=>row.date),['2026-11-25','2026-11-26']);
+  const [first]=result.rows;
+  assert.equal(first.master,f.masters[0].name);
+  assert.equal(first.time,'09:30');
+  assert.deepEqual(first.services[0],{name:'Услуга 1',quantity:2});
+  assert.ok(first.address);
+  assert.ok(!('phone' in first));
+});
+
+test('для кладовщика можно изменить набор разделов независимо от списка мастеров',async t=>{
+  const f=await setup(t),actor={...context,id:'33',isAdmin:false};
+  for(const sections of [['warehouse','schedule'],['booking']]){
+    const list=await f.service.accessList(context);
+    await f.service.saveAccess({revision:list.revision,entries:[...list.entries.filter(e=>e.userId!=='33'),{userId:'33',role:'storekeeper',sections}]},context);
+    const saved=(await f.service.accessList(context)).entries.find(e=>e.userId==='33');
+    assert.equal(saved.role,'storekeeper');
+    assert.deepEqual(new Set(saved.sections),new Set(sections));
+    assert.deepEqual(new Set((await f.service.permissions(actor)).sections),new Set(sections));
+  }
+  await assert.rejects(f.service.authorize(actor,'/api/warehouse'),{code:'SECTION_FORBIDDEN'});
+  await assert.rejects(f.service.authorize(actor,'/api/access'),{code:'APP_ADMIN_REQUIRED'});
+  assert.equal((await f.store.read()).masters.length,1);
+});
+
+test('услуги для склада сохраняются при записи и дополняются при обычной загрузке листа',async t=>{
+  const f=await setup(t);
+  await f.service.save({...await input(f),assignedMasterId:'m1'},context);
+  const read=async()=> (await f.service.warehouse('2026-11-25','2026-11-25',null,context)).rows[0];
+  const row=await read();
+  assert.equal(row.address,'Новый адрес');
+  assert.deepEqual(row.services[0],{name:'Услуга 1',quantity:2});
+  await f.store.transaction(async(state,persist)=>{delete state.bookings[0].services;await persist(state);});
+  assert.equal((await read()).productsUnavailable,true);
+  const page=await f.service.calendar('2026-11-25',null,context,{summary:true,refresh:true});
+  await page.rememberServices(await f.crm.calendarProducts(page.deals,context));
+  assert.deepEqual((await read()).services,row.services);
+});

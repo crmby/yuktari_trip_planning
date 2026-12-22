@@ -116,13 +116,13 @@ test('Wialon: реальное расхождение называет толь�
   await f.integration.pull();const state=await f.store.read();
   assert.match(state.bookings[0].wialon.message,/конец окна, адрес/);assert.ok(!state.bookings[0].wialon.message.includes('PRIVATE_ADDRESS'));assert.equal(state.wialonJobs[0].status,'conflict');
 });
-test('Wialon: изменение геоточки не блокирует корректное назначение и резерв, но остаётся предупреждением',async t=>{
+test('Wialon: изменение геоточки не блокирует корректное назначение и резерв, предупреждение скрыто',async t=>{
   const f=await setup(t);await f.integration.flush();
   f.remote[0].x+=0.01;f.remote[0].y-=0.02;
   Object.assign(f.remote[0],{u:101,s:1,p:{...f.remote[0].p,r:{id:5,vt:unixTime('2026-11-25','09:00')}}});
   await f.store.transaction(async(s,p)=>{Object.assign(s.wialonJobs[0],{status:'conflict',code:'WIALON_ORDER_CHANGED',message:'В Wialon отличаются поля: долгота, широта.'});await p(s);});
   const writes=f.calls.filter(c=>c!=='orders').length;await f.integration.pull();
-  let state=await f.store.read();assert.deepEqual(state.bookings[0].masterIds,['m1']);assert.equal(state.bookings[0].actualStart,'09:00');assert.match(state.bookings[0].wialon.warning,/Координаты точки/);assert.notEqual(state.bookings[0].wialon.code,'WIALON_ORDER_CHANGED');
+  let state=await f.store.read();assert.deepEqual(state.bookings[0].masterIds,['m1']);assert.equal(state.bookings[0].actualStart,'09:00');assert.equal(state.bookings[0].wialon.warning,'');assert.notEqual(state.bookings[0].wialon.code,'WIALON_ORDER_CHANGED');
   assert.ok(assignmentError('m1',booking('b2'),state));assert.equal(f.calls.filter(c=>c!=='orders').length,writes);
   await f.integration.flush();state=await f.store.read();assert.equal(state.bookings[0].wialon.status,'sent');assert.ok(!f.calls.includes('order/update'));assert.equal(f.remote[0].x,state.wialonJobs[0].payload.x+0.01);
   await f.integration.pull();state=await f.store.read();assert.equal(state.audit.filter(a=>a.action==='booking.wialon-assigned').length,1); // No repeated assignment on every read.
@@ -135,7 +135,7 @@ test('Wialon: назначение из маршрута принимается 
     if(reason==='funnel')await f.store.transaction(async(s,p)=>{s.masters[0].funnels=['6'];await p(s);});
     if(reason==='duration')f.remote[0].p.ut=3600;
     if(reason==='requirements')f.remote[0].cmp={};
-    await f.integration.pull();const state=await f.store.read();assert.deepEqual(state.bookings[0].masterIds,['m1'],reason);assert.equal(state.bookings[0].crmAssignmentPending,true);assert.match(state.bookings[0].wialon.warning,/Координаты точки/);assert.ok(state.reservations.length>0);
+    await f.integration.pull();const state=await f.store.read();assert.deepEqual(state.bookings[0].masterIds,['m1'],reason);assert.equal(state.bookings[0].crmAssignmentPending,true);assert.equal(state.bookings[0].wialon.warning,'');assert.ok(state.reservations.length>0);
   }
 });
 test('Wialon: импорт передаёт поля, длительность в секундах и ограничения обоим объектам; повтор не создаёт дубликат',async t=>{
@@ -364,6 +364,54 @@ test('Wialon: удалённая удалённо заявка не создаё
   const f=await setup(t);await f.integration.flush();f.remote.length=0;
   await f.store.transaction(async(s,p)=>{f.integration.invalidate(s);await p(s);});await f.integration.flush();assert.equal(f.calls.filter(v=>v==='import').length,1);assert.equal((await f.store.read()).wialonJobs[0].code,'WIALON_ORDER_MISSING');
 });
+test('Маршрутный лист публикует запись только после чтения созданной заявки Wialon',async t=>{
+  const f=await lifecycle(t);
+  const request=await f.request();
+  const sheet=()=>f.service.calendar(request.draft.date,null,context);
+  const send=f.client.importOrder;
+  let attempts=0;
+  f.client.importOrder=async()=>{attempts++;};
+  const result=await f.service.save(request,context);
+  assert.ok(result.exportError);
+  assert.equal(result.booking.awaitingExport,true);
+  assert.equal((await sheet()).bookings.length,0);
+  assert.equal(f.remote.length,0);
+  const repeated=await f.service.save(await f.request(),context);
+  assert.equal(repeated.booking.id,result.booking.id);
+  assert.ok(repeated.exportError);
+  assert.equal(attempts,1);
+  f.client.importOrder=send;
+});
+
+test('Успешное сохранение подтверждено Wialon до ответа формы и видно в листе',async t=>{
+  const f=await lifecycle(t);
+  const result=await f.service.save(await f.request(),context);
+  assert.equal(result.exportError,undefined);
+  assert.equal(result.booking.awaitingExport,false);
+  assert.equal(result.booking.wialon.orderId,String(f.remote[0].id));
+  assert.equal((await f.service.calendar(result.booking.date,null,context)).bookings.length,1);
+});
+
+test('Неподтверждённое изменение скрыто до успешной повторной сверки той же заявки',async t=>{
+  const f=await lifecycle(t);
+  const first=await f.service.save(await f.request(),context);
+  const edit=await f.request();
+  edit.draft.comment='Изменённый комментарий';
+  const call=f.client.call;
+  f.client.call=(method,input)=>method==='order/update'?Promise.resolve():call(method,input);
+  const failed=await f.service.save(edit,context);
+  assert.ok(failed.exportError);
+  assert.equal((await f.service.calendar(edit.draft.date,null,context)).bookings.length,0);
+  f.client.call=call;
+  const retry=await f.request();
+  retry.draft.comment=edit.draft.comment;
+  const verified=await f.service.save(retry,context);
+  assert.equal(verified.exportError,undefined);
+  assert.equal(f.remote.length,1);
+  assert.equal(f.remote[0].id,Number(first.booking.wialon.orderId));
+  assert.equal((await f.service.calendar(edit.draft.date,null,context)).bookings.length,1);
+});
+
 async function lifecycle(t){
   const f=await setup(t),crm=fixture();
   await f.store.transaction(async(s,p)=>{s.bookings=[];s.wialonJobs=[];await p(s);});

@@ -14,7 +14,10 @@ export function createWialonIntegration({config={},store,portal,client=createWia
   let pulling, exporting, timer, stopped=false, lastRead=0, health={ok:!enabled,message:enabled?'Подключение Wialon ещё не проверено.':'Wialon отключён.'};
   function configured(){if(!config.token || !config.resourceId)throw new WialonError('WIALON_CONFIG_REQUIRED','Заполните WIALON_TOKEN и WIALON_RESOURCE_ID на сервере.');}
   const savedBooking=(state,id)=>state.bookings.find(b=>b.id===id) || state.retiredBookings?.find(b=>b.id===id);
-  function show(booking,job){booking.wialon={status:job.status,code:job.code || '',orderId:job.orderId || '',message:job.message || '',warning:[job.coordinateWarning,job.fieldWarning].filter(Boolean).join(' ')};}
+  function show(booking,job){
+    if(job.status==='sent' && job.orderId && job.orderUid && job.exportedSignature===job.signature)delete booking.awaitingExport;
+    booking.wialon={status:job.status,code:job.code || '',orderId:job.orderId || '',message:job.message || '',warning:''};
+  }
   function retire(state,booking){
     const job=state.wialonJobs?.find(job=>job.id===booking.id);
     if(job && job.status!=='cancelled')Object.assign(job,{version:job.version+1,cancel:true,payload:null,status:'queued',code:'',message:'Проверяем отмену предыдущего выезда в Wialon.'});
@@ -30,7 +33,13 @@ export function createWialonIntegration({config={},store,portal,client=createWia
     try { configured();if(booking.status!=='cancelled')payload=orderPayload(booking,deal,label,config.resourceId); }
     catch(cause){error=safeError(cause);}
     const signature=digest([payload || null,booking.status==='cancelled',error?.code,booking.masterId || '',booking.actualStart]);
-    if(job?.signature===signature){show(booking,job);return;}
+    if(job?.signature===signature){
+      const retryEdit=job.code==='WIALON_ORDER_CHANGED' && job.orderId && job.orderUid && !job.hadRoute;
+      if(booking.awaitingExport && !error && (job.status==='blocked' || retryEdit) && !job.createUncertain && !job.routeUncertain){
+        job.status='queued';job.version++;job.code='';job.message='';
+      }
+      show(booking,job);return;
+    }
     if(!job){job={id:booking.id,label,resourceId:config.resourceId,version:0,touchedUnitIds:[]};state.wialonJobs.push(job);}
     Object.assign(job,{version:job.version+1,signature,payload:payload || null,cancel:booking.status==='cancelled',status:error?'blocked':'queued',message:error?.message || '',code:error?.code || '',updatedAt:now()});
     show(booking,job);
@@ -148,15 +157,10 @@ export function createWialonIntegration({config={},store,portal,client=createWia
         show(booking,job);changed=true;
       }
       const differences=orderDifferences(order,job.payload);
-      const coordinateWarning=differences.some(field=>field==='x' || field==='y')?'Координаты точки в Wialon отличаются от сохранённого адреса. Проверьте точку в Logistics.':'';
-      if((job.coordinateWarning || '')!==coordinateWarning){job.coordinateWarning=coordinateWarning;show(booking,job);changed=true;}
+      if(booking.wialon?.warning){show(booking,job);changed=true;}
       const blockingDifferences=differences.filter(field=>field!=='x' && field!=='y');
       // Assignment and its busy reservation do not depend on geocoder rounding
       // or a point edited in Logistics. Keep export/readback verification strict.
-      if(scheduled && blockingDifferences.length){
-        const warning='В Wialon отличаются поля: '+differenceLabels(blockingDifferences)+'.';
-        if(job.fieldWarning!==warning){job.fieldWarning=warning;show(booking,job);changed=true;}
-      }else if(job.fieldWarning){delete job.fieldWarning;show(booking,job);changed=true;}
       if(!scheduled && blockingDifferences.length){
         if(['queued','sending'].includes(job.status))continue; // An explicit edit is waiting to be exported.
         const message='В Wialon отличаются поля: '+differenceLabels(blockingDifferences)+'. Проверьте заявку в Logistics.';
@@ -351,7 +355,7 @@ export function createWialonIntegration({config={},store,portal,client=createWia
       await change(id,version,job=>{Object.assign(job,failure);job.status=job.status==='sending'?'uncertain':'blocked';}).catch(()=>{});
     }
   }
-  async function flush(){
+  async function flush(onlyId){
     if(!enabled || stopped)return;
     if(exporting)return exporting;
     exporting=(async()=>{
@@ -365,7 +369,7 @@ export function createWialonIntegration({config={},store,portal,client=createWia
         saved=await store.read();
       }
       const jobs=saved.wialonJobs || [];
-      const pending=jobs.filter(j=>['queued','sending','uncertain'].includes(j.status));
+      const pending=jobs.filter(j=>(!onlyId || j.id===onlyId) && ['queued','sending','uncertain'].includes(j.status));
       if(!pending.length)return;
       const units=await client.units();
       for(const job of pending)await exportOne(job,units);

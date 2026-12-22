@@ -1,6 +1,6 @@
 import {searchAddress} from './addresses.js';
 import {boundaries} from './districts.js';
-import {validDate,masterIds,addressPoint} from './planner.js';
+import {validDate,masterIds,addressPoint,normalizeHouse} from './planner.js';
 
 export {addressPoint};
 // Count ray crossings across all boundary segments, including inner rings.
@@ -70,7 +70,7 @@ export function setupMaps({field,notify,escape,masterNames,state,api,live}){
   }
   function choose(address,p){
     cancel();
-    input.value=address;field('lat').value=String(p.lat);field('lon').value=String(p.lon);
+    input.value=address=normalizeHouse(address);field('lat').value=String(p.lat);field('lon').value=String(p.lon);
     matchedAddress=address;manualPin=!address;
     mark(p,true);hint.textContent='Точка выбрана. При сохранении выезда она запишется в контакт.';
     if(p.approximate)hint.textContent='Положение дома приблизительное. Проверьте точку перед сохранением.';

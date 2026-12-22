@@ -46,3 +46,35 @@ input[type=search]::-webkit-search-cancel-button{appearance:none;width:12px;heig
 .village-number span{padding:1px 4px;background:white;color:#174e83;border:1px solid #78a7d1;border-radius:5px;font:600 11px/15px Arial,sans-serif;white-space:nowrap;box-shadow:0 1px 3px #183e5933}
 .village-number.approximate span{background:#fff5d5;border:1px dashed #ac7c22;color:#734b00}
 .village-number:hover span,.village-number:focus span{background:#006adc;color:white}
+
+/* Маршрутный лист */
+#view-sheet{position:relative;min-height:390px}
+#view-sheet .filters{grid-template-columns:repeat(auto-fit,minmax(168px,1fr));align-items:start;gap:14px;overflow:visible}
+#view-sheet .filters .search-field{grid-column:auto}
+.sheet-field,.date-stepper label{min-width:0;font-size:12px;color:var(--ink-2)}
+.sheet-picker{position:relative;margin-top:6px;color:var(--ink)}
+.sheet-picker summary{list-style:none;background:#fff;border:1px solid #cdd4db;border-radius:6px;min-height:36px;padding:8px 30px 8px 10px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:pointer;font-size:13px}
+.sheet-picker summary::-webkit-details-marker{display:none}
+.sheet-picker summary:after{content:'';position:absolute;right:14px;top:14px;width:6px;height:6px;border:solid #71869b;border-width:0 1.5px 1.5px 0;transform:rotate(45deg)}
+.sheet-picker[open] summary{border-color:#007aff;box-shadow:0 0 0 2px #007aff20}
+.sheet-options{position:absolute;z-index:25;top:calc(100% + 5px);left:0;width:max(100%,235px);max-width:85vw;max-height:300px;overflow:auto;background:white;border-radius:10px;border:1px solid var(--line);box-shadow:0 10px 28px #173a6226;padding:6px}
+.sheet-options .check{display:flex;align-items:center;gap:9px;padding:8px;cursor:pointer;border-radius:6px;white-space:normal;margin:0}
+.sheet-options .check:hover{background:#edf6ff}
+.sheet-options .check:first-child{border-bottom:1px solid var(--line);color:#006bdc}
+.sheet-options input{flex-shrink:0}
+.sheet-options{right:0}
+.date-stepper>div{display:flex;gap:6px;margin-top:6px}
+.date-stepper .button{flex:1;min-height:28px;height:28px;padding:0;display:grid;place-items:center;color:#006ce0;font-size:19px}
+.route-table .row-actions{display:grid;grid-template-columns:1fr;min-width:158px;gap:8px}
+.route-table .row-actions .button{width:100%;height:34px;display:grid;place-items:center;padding:0 6px}
+.route-table .slot-heading th{width:auto;padding:10px 14px;background:#e9f4ff;color:#075db5;font-size:14px;font-weight:600}
+.slot-heading span{display:inline-block;background:white;border-radius:12px;margin-left:8px;padding:1px 9px;font-size:12px}
+#booking-notice{margin:12px 0 0;padding:12px;line-height:1.5;overflow-wrap:anywhere;position:static;background:#e6f7f0;color:#11633f;border-radius:8px}
+#booking-notice.error{background:#fff1f0;color:#bd2525}
+#sheet-loader{position:absolute;inset:0;z-index:40;background:#f5faff9c;backdrop-filter:blur(4px);display:flex;align-items:center;flex-direction:column;padding-top:min(20vh,170px);gap:18px;color:#164b7d;font-weight:600}
+#sheet-loader[hidden],.filters select[hidden]{display:none!important}
+.drive{width:70px;height:70px;border-radius:50%;border:5px solid #c7e4ff;border-right-color:#0878ef;box-shadow:0 0 0 12px #fff9,0 6px 25px #0066cc21;animation:drive-loop 1.8s linear infinite}
+.drive svg{width:30px;display:block;margin:-12px auto 0}
+@keyframes drive-loop{to{transform:rotate(360deg)}}
+@media(prefers-reduced-motion:reduce){.drive{animation:none}}
+@media(max-width:500px){#view-sheet .filters{grid-template-columns:1fr}.sheet-options{width:100%}}

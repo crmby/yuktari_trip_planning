@@ -722,11 +722,11 @@ test('Пустой адрес заполняется из контакта, то
   assert.equal(deal.address,'Минск, ул. Тестовая, 13/3');assert.equal(deal.apartment,'14');
   const req=await input(f);Object.assign(req.draft,{address:deal.address,lat:'53.9',lon:'27.56'});
   await f.service.save(req,context);
-  assert.equal(contact[f.contactKeys.address],deal.address+'|53.9;27.56');
+  assert.equal(contact[f.contactKeys.address],'Минск, ул. Тестовая, 13к3|53.9;27.56');
   assert.equal(contact[f.contactKeys.installationDate],'2022-05-10');
   assert.equal(contact.UF_CRM_1532084137274,'13/3');
   contact.UF_CRM_1532084137274='99';
-  assert.equal((await f.crm.getDeal('101',context)).address,deal.address);
+  assert.equal((await f.crm.getDeal('101',context)).address,'Минск, ул. Тестовая, 13к3');
 });
 
 test('Маршрут и длительность остаются у выезда при изменении CRM до и после записи',async t=>{

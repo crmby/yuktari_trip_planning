@@ -5,6 +5,10 @@ export const ROUTES = ['Светлогорск', 'Минск', 'Борисов',
 export const STATUSES = { planned: 'Запланирован', enroute: 'В пути', done: 'Выполнен', cancelled: 'Отменён' };
 export const DEMO_DATE = '2026-11-25';
 export const BUFFER = 30;
+export function normalizeHouse(address){
+  return String(address ?? '').replace(/(^|[\s,])(\d+[а-яa-z]?)\s*\/\s*(\d+[а-яa-z]?)(?=$|[\s,;|])/giu,
+    (match,prefix,house,block,index,text)=>/(?:кв\.?|квартира|офис)\s*$/iu.test(text.slice(0,index))?match:prefix+house+'к'+block);
+}
 
 export function minutes(value) {
   if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(value || '')) return NaN;
@@ -166,7 +170,6 @@ export function conflicts(booking,state){
     if(!shift || start<minutes(shift.start) || start+booking.duration>minutes(shift.end))reasons.push('Выезд вне рабочего графика');
     if(!booking.manualAssignment && (!deal || !eligible(master,booking,deal,state)))reasons.push('Мастер недоступен для воронки или направления');
     if(!usesReserve(booking.route) && master.routeOverrides?.[booking.date]?.length && !master.routeOverrides[booking.date].includes(booking.route))reasons.push('У мастера на этот день назначено другое направление');
-    if(master && !fits(start,booking.duration,blocks(state,id,booking.date,booking.id)))reasons.push('Пересечение выездов с учётом дороги');
   }
   return [...new Set(reasons)];
 }

@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import {normalizeHouse} from '../../public/js/planner.js';
 import { AppError, requireId } from './errors.js';
 import { calendarBase, reserveGroups, workingHours, addressPoint, findSlot, validateDraft, minutes, time, validDate, masterIds, migrateMaster,assignmentError } from '../../public/js/planner.js';
 import { accessFor,accessRows,replaceAccess,requireSection,requireAdmin,MASTER_SECTIONS } from './access.js';
@@ -9,6 +10,7 @@ const properties = [...crmProperties, 'route', 'duration'];
 function cleanDraft(input) {
   const draft = { dealId: requireId(input?.dealId, 'сделки'), city: '', region: '', district: '', lat: '', lon: '', special: false, status: 'planned' };
   for (const property of properties) draft[property] = property === 'duration' ? Number(input[property]) : String(input[property] ?? '').trim();
+  draft.address=normalizeHouse(draft.address);
   if(draft.address.includes('|'))throw new AppError(400,'INVALID_ADDRESS','Выберите адрес без служебного разделителя.');
   if (draft.address.length > 2000 || draft.apartment.length > 100 || draft.comment.length > 10000) throw new AppError(400, 'VALUE_TOO_LONG', 'Слишком длинный адрес, квартира или комментарий.');
   for(const key of ['lat','lon'])draft[key]=String(input[key] ?? '').trim();
@@ -39,7 +41,7 @@ function recordFromDeal(deal, old) {
     candidateIds:old?.candidateIds || [],dayRouteMasterIds:old?.dayRouteMasterIds || [],settingsMasterIds:old?.settingsMasterIds || [],
     manualAssignment:old?.manualAssignment===true,
     removalWarning:old.removalWarning,removalPending:Boolean(old.removedMasters?.length && old.syncState!=='pending'),
-    assignmentSource:old.assignmentSource || '',wialon:old.wialon,
+    assignmentSource:old.assignmentSource || '',wialon:old.wialon,awaitingExport:Boolean(old.awaitingExport),
     status: old?.status === 'cancelled' ? 'cancelled' : deal.completion === 'Выполнен' ? 'done' : 'planned',
     syncState: old?.syncState || 'synced', special: false, city: '', region: '', district: '', lat: '', lon: '',
   };
@@ -167,7 +169,7 @@ export function createPlanningService({ crm, store, managerIds = [], appUrl, wia
     });
     wialon?.kick();
     const byDeal=new Map(saved.bookings.map(booking=>[booking.dealId,booking]));
-    return { ...page,next,bookings:page.deals.map(deal=>recalculateCandidates(visibleRecord(deal,saved,byDeal.get(deal.id)),deal,{...planningState(saved),routeOptions})).filter(Boolean),revision:saved.revision };
+    return { ...page,next,bookings:page.deals.map(deal=>recalculateCandidates(visibleRecord(deal,saved,byDeal.get(deal.id)),deal,{...planningState(saved),routeOptions})).filter(b=>b && !b.awaitingExport),revision:saved.revision };
   }
   async function save(input, context) {
     requireSection(await permissions(context),input.cancel?'sheet':'booking');
@@ -210,6 +212,7 @@ export function createPlanningService({ crm, store, managerIds = [], appUrl, wia
       const changedMaster=assigned[0] && (newLifecycle || old?.masterId!==assigned[0] || old?.crmAssignmentPending);
       const change=!cancelling && changedMaster ? await crm.assignment(current,state.masters.find(m=>m.id===assigned[0]),meta,context) : null;
       const booking = { ...draft, ...slot,manualAssignment:!cancelling && (input.assignedMasterId!==undefined ? Boolean(input.assignedMasterId) : old?.manualAssignment===true && old?.status!=='cancelled'),candidateIds:cancelling?old?.candidateIds || []:slot.masterIds,masterIds:assigned,masterId:assigned[0] || '', id: newLifecycle?randomUUID():old?.id || randomUUID(), syncState: 'pending', updatedBy: context.id };
+      if(wialon?.enabled && !cancelling)booking.awaitingExport=true;
       if(old && !newLifecycle){
         if(old.removedMasters?.length)booking.removedMasters=[...old.removedMasters];
         if(old.masterId && (cancelling || !assigned.length))(booking.removedMasters ||= []).push(old.masterId);
@@ -246,6 +249,25 @@ export function createPlanningService({ crm, store, managerIds = [], appUrl, wia
         throw new AppError(502, 'CRM_SYNC_UNCERTAIN', 'Подтверждение сохранения задерживается. Выезд зарезервирован; приложение автоматически проверит результат.');
       }
     });
+    if(wialon?.enabled && !input.cancel && result.booking?.awaitingExport){
+      const id=result.booking.id;
+      await wialon.flush(id);
+      let saved=await store.read();
+      // Another export may have been running before this save entered the queue.
+      if(saved.wialonJobs?.some(j=>j.id===id && j.status==='queued')){
+        await wialon.flush(id);
+        saved=await store.read();
+      }
+      const latest=saved.bookings.find(b=>b.id===id);
+      if(latest){
+        result.booking=recordFromDeal(result.deal,latest);
+        result.revision=saved.revision;
+        if(latest.awaitingExport){
+          const health=wialon.status();
+          result.exportError=latest.wialon?.message || (!health.ok && health.message) || 'Нет подтверждения создания заявки.';
+        }
+      }
+    }
     wialon?.kick();return result;
   }
   async function settings(input, context) {

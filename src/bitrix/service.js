@@ -8,6 +8,12 @@ import { assignmentMatches, DEAL_PAGE_SIZE } from './crm.js';
 
 const crmProperties = ['address', 'apartment', 'date', 'windowStart', 'windowEnd', 'comment', 'installationDate'];
 const properties = [...crmProperties, 'route', 'duration'];
+function contactDistricts(state){
+  return [...new Set(state.bookings.map(b=>b.district).filter(Boolean))].sort((a,b)=>a.localeCompare(b,'ru'));
+}
+function sheetFields(deal){
+  return {district:deal.district || '',funnel:String(deal.funnel),funnelName:deal.funnelName || ''};
+}
 function serviceItems(deal){
   if(deal.productsUnavailable || deal.productsPending || !Array.isArray(deal.products))return;
   return deal.products.map(({name,quantity})=>({name,quantity}));
@@ -49,7 +55,7 @@ function recordFromDeal(deal, old) {
     removalWarning:old.removalWarning,removalPending:Boolean(old.removedMasters?.length && old.syncState!=='pending'),
     assignmentSource:old.assignmentSource || '',wialon:old.wialon,awaitingExport:Boolean(old.awaitingExport),
     status: old?.status === 'cancelled' ? 'cancelled' : deal.completion === 'Выполнен' ? 'done' : 'planned',
-    syncState: old?.syncState || 'synced', special: false, city: '', region: '', district: '', lat: '', lon: '',
+    syncState: old?.syncState || 'synced', special: false, city: '', region: '', district: deal.district || '', lat: '', lon: '',
   };
 }
 function visibleRecord(deal,saved,old=saved.bookings.find(b=>b.dealId===deal.id)){
@@ -119,15 +125,19 @@ export function createPlanningService({ crm, store, managerIds = [], appUrl, wia
       if(changed)await persist(state);
     });
   }
-  async function rememberFunnels(deals){
-    if(!wialon?.enabled)return;
-    const byId=new Map(deals.map(deal=>[deal.id,String(deal.funnel)]));
+  async function rememberSheetFields(deals){
+    const byId=new Map(deals.map(d=>[d.id,sheetFields(d)]));
     await store.transaction(async(state,persist)=>{
-      let changed=false;
-      for(const booking of state.bookings)if(byId.has(booking.dealId) && booking.funnel!==byId.get(booking.dealId)){
-        booking.funnel=byId.get(booking.dealId);changed=true;
+      let changed=false,funnelChanged=false;
+      for(const booking of state.bookings){
+        const fields=byId.get(booking.dealId);
+        if(!fields || Object.keys(fields).every(k=>booking[k]===fields[k]))continue;
+        funnelChanged ||= fields.funnel!==booking.funnel;
+        Object.assign(booking,fields);
+        changed=true;
       }
-      if(changed){wialon.invalidate(state);await persist(state);}
+      if(funnelChanged)wialon?.invalidate(state);
+      if(changed)await persist(state);
     });
   }
   async function authorize(context,path){
@@ -156,7 +166,7 @@ export function createPlanningService({ crm, store, managerIds = [], appUrl, wia
   }
   async function deal(id, context) {
     await wialon?.pull().catch(()=>{}); // CRM remains readable; writes still require a fresh Wialon read.
-    const item = await crm.getDeal(id, context);await rememberFunnels([item]);let saved = await store.read();
+    const item = await crm.getDeal(id, context);await rememberSheetFields([item]);let saved = await store.read();
     const operations = saved.operations.filter(op=>op.dealId===item.id && op.userId===context.id && op.status!=='done');
     const confirmed=operations.filter(op=>item.contactId===op.contactId && matches(item,op.draft,op.assignment));
     if(confirmed.length)saved=await store.transaction(async(state,persist)=>{
@@ -191,7 +201,7 @@ export function createPlanningService({ crm, store, managerIds = [], appUrl, wia
     const after=Number(cursor?.split(':')[1] || 0);
     const scheduled=saved.bookings.filter(booking=>booking.date===date && Number(booking.dealId)>after).sort((a,b)=>Number(a.dealId)-Number(b.dealId));
     const selected=scheduled.slice(0,DEAL_PAGE_SIZE);
-    if(!selected.length)return {deals:[],bookings:[],next:null,unavailable:0,revision:saved.revision};
+    if(!selected.length)return {districts:contactDistricts(saved),deals:[],bookings:[],next:null,unavailable:0,revision:saved.revision};
     // The local booking date is authoritative. CRM is read only for these IDs
     // and current access; changing a CRM service date never creates/moves a trip.
     const ids=selected.map(booking=>booking.dealId);
@@ -200,7 +210,7 @@ export function createPlanningService({ crm, store, managerIds = [], appUrl, wia
     const {routes:routeOptions,...page}=await crm.getDealsByIds(ids,context,{includeProducts:!defer});
     if(defer)crm.prepareProducts(page.deals,context,refresh);
     await rememberServices(page.deals,selected);
-    await rememberFunnels(page.deals);saved=await store.read();
+    await rememberSheetFields(page.deals);saved=await store.read();
     const next=scheduled.length>DEAL_PAGE_SIZE?'0:'+selected.at(-1).dealId:null;
     const confirmed=defer?[]:saved.operations.filter(op=>op.userId===context.id && op.status!=='done' && page.deals.some(deal=>deal.id===op.dealId && deal.contactId===op.contactId && matches(deal,op.draft,op.assignment)));
     if(confirmed.length)saved=await store.transaction(async(state,persist)=>{
@@ -210,7 +220,7 @@ export function createPlanningService({ crm, store, managerIds = [], appUrl, wia
     });
     wialon?.kick();
     const byDeal=new Map(saved.bookings.map(booking=>[booking.dealId,booking]));
-    return { ...page,next,rememberServices:items=>rememberServices(items,selected),bookings:page.deals.map(deal=>recalculateCandidates(visibleRecord(deal,saved,byDeal.get(deal.id)),deal,{...planningState(saved),routeOptions})).filter(b=>b && !b.awaitingExport),revision:saved.revision };
+    return { ...page,districts:contactDistricts(saved),next,rememberServices:items=>rememberServices(items,selected),bookings:page.deals.map(deal=>recalculateCandidates(visibleRecord(deal,saved,byDeal.get(deal.id)),deal,{...planningState(saved),routeOptions})).filter(b=>b && !b.awaitingExport),revision:saved.revision };
   }
   async function save(input, context) {
     requireSection(await permissions(context),input.cancel?'sheet':'booking');
@@ -240,7 +250,7 @@ export function createPlanningService({ crm, store, managerIds = [], appUrl, wia
       if(cancelling && !old)throw new AppError(404,'BOOKING_NOT_FOUND','Выезд не найден.');
       if (cancelling) draft = cleanDraft({ ...current, dealId: current.id, date: old.date, route:old.route, duration:old.duration });
       // Recheck after slow CRM reads, immediately before admitting a reservation.
-      draft.funnel=String(current.funnel);
+      Object.assign(draft,sheetFields(current));
       if(!cancelling)await wialon?.refreshState(state,persist);
       const newLifecycle=!cancelling && (old?.status==='cancelled' || old?.wialon?.code==='WIALON_ORDER_MISSING');
       const planning = { ...planningState(state), mode: 'bitrix', deals: [current], routeOptions: meta.routes };
@@ -278,6 +288,7 @@ export function createPlanningService({ crm, store, managerIds = [], appUrl, wia
         await crm.write(draft.dealId, current.contactId, fields, context);
         const actual = await crm.getDeal(draft.dealId, context);
         if (actual.contactId !== current.contactId || !matches(actual, writeDraft, operation.assignment)) throw new AppError(502, 'CRM_READBACK_MISMATCH', 'CRM не подтвердила все сохранённые значения. Проверьте результат в сделке и контакте.');
+        Object.assign(booking,sheetFields(actual));
         booking.services=serviceItems(actual) ?? booking.services;
         booking.syncState = 'synced'; if (cancelling) booking.status = 'cancelled'; operation.status = 'done';
         wialon?.invalidate(state);
@@ -470,7 +481,7 @@ export function createPlanningService({ crm, store, managerIds = [], appUrl, wia
       const current=await crm.getDeal(booking.dealId,context,{includeProducts:wialon?.enabled===true}),meta=await crm.metadata(context);
       if(booking.syncState==='pending')throw new AppError(409,'CRM_RECONCILIATION_REQUIRED','Дождитесь подтверждения сохранения выезда.');
       const masterId=String(input.masterId || '');
-      booking.funnel=String(current.funnel);
+      Object.assign(booking,sheetFields(current));
       // One fresh Wialon snapshot under the lock, after the slower CRM reads.
       await wialon?.refreshState(state,persist);
       if(input.revision!==state.revision)throw new AppError(409,'STATE_CHANGED','Занятость изменилась. Проверьте выезд и повторите выбор.');

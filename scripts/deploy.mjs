@@ -92,7 +92,7 @@ try {
       runtime: 'node20', install: 'cd /opt/app && npm ci --omit=dev',
       start: 'cd /opt/app && node src/server.js', port: '3000', cleanDeploy: 'true',
       displayName: 'Планирование выездов', description: 'Планирование выездов сотрудников Юктари',
-      changelog: process.env.DEPLOY_CHANGELOG || 'Добавили раздел «Кладовщики» и одноимённую роль. Можно выбрать период, посмотреть назначенные выезды и подготовить предпросмотр отгрузки.',
+      changelog: process.env.DEPLOY_CHANGELOG || 'Район выезда теперь берётся из карточки контакта. В разделе «Кладовщики» появились комментарии, названия воронок и фильтры по мастерам и воронкам.',
       env: JSON.stringify(runtimeEnv), dataDirs: JSON.stringify([dataDir]),
     })) form.set(name, value);
     if (catalogChoice !== undefined) form.set('showInBitrix24',String(catalogChoice));

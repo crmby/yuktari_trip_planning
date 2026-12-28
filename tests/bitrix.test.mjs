@@ -1,3 +1,4 @@
+import {filterWarehouse,warehouseRows} from '../public/js/warehouse.js';
 import {calendarBase} from '../public/js/planner.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -616,7 +617,7 @@ test('сохранение обновляет только согласован�
   assert.equal(result.booking.syncState,'synced');assert.equal(result.booking.masterId,'');assert.deepEqual(result.booking.candidateIds,['m1']);
   assert.equal(result.deal.address,'Новый адрес');assert.equal(result.deal.installationDate,'2022-05-10');
   assert.equal(result.deal.windowStart,'09:00');assert.equal(result.deal.comment,request.draft.comment);
-  assert.deepEqual(Object.keys(f.writes[0].body).sort(),Object.values(f.contactKeys).filter(key=>key!==f.contactKeys.route).sort());
+  assert.deepEqual(Object.keys(f.writes[0].body).sort(),[f.contactKeys.address,f.contactKeys.apartment,f.contactKeys.installationDate].sort());
   assert.deepEqual(Object.keys(f.writes[1].body).sort(),Object.values(f.dealKeys).filter(key=>key!==f.dealKeys.duration).sort());
   assert.equal(f.writes.some(w=>/products|wialon/i.test(w.path)),false);
   assert.equal(f.writes.some(w=>'stageId' in w.body),false);
@@ -1046,4 +1047,49 @@ test('услуги для склада сохраняются при запис�
   const page=await f.service.calendar('2026-11-25',null,context,{summary:true,refresh:true});
   await page.rememberServices(await f.crm.calendarProducts(page.deals,context));
   assert.deepEqual((await read()).services,row.services);
+});
+
+test('район берётся только из контакта, обновляется в листе и на складе без записи поля в CRM',async t=>{
+  const f=await setup(t),contact=f.contacts.get('201'),key=f.contactKeys.district;
+  assert.equal(key,'ufCrm1532084027023');
+  contact[key]=' Борисовский   район ';
+  const draft=await input(f);
+  draft.draft.district='Район из формы';
+  const saved=await f.service.save({...draft,assignedMasterId:'m1'},context);
+  assert.equal(saved.booking.district,'Борисовский район');
+  assert.equal(contact[key],' Борисовский   район ');
+  const warehouse=async()=> (await f.service.warehouse('2026-11-25','2026-11-25',null,context)).rows[0];
+  const row=await warehouse();
+  assert.equal(row.district,'Борисовский район');
+  assert.equal(row.comment,draft.draft.comment);
+  assert.equal(row.funnel,'0');
+  assert.equal(row.funnelName,saved.deal.funnelName);
+  assert.deepEqual((await f.service.calendar('2026-11-26',null,context)).districts,['Борисовский район']);
+  for(const name of ['Логойский','']){
+    contact[key]=name;
+    const sheet=await f.service.calendar('2026-11-25',null,context,{summary:true});
+    assert.equal(sheet.bookings[0].district,name);
+    assert.deepEqual(sheet.districts,name?[name]:[]);
+    assert.equal((await warehouse()).district,name);
+  }
+});
+
+test('район из поля-списка доступен только для чтения и отображается названием',async t=>{
+  const f=await setup(t),key=f.contactKeys.district;
+  f.contacts.get('201')[key]=55;
+  const crm=createCrm(async(path,options)=>{
+    const response=await f.call(path,options);
+    if(path==='/contacts/fields')response.data.fields[key]={isReadOnly:true,items:[{ID:'55',VALUE:'Минский район'}]};
+    return response;
+  });
+  assert.equal((await crm.getDeal('101',context)).district,'Минский район');
+});
+
+test('склад фильтрует одновременно по нескольким мастерам и воронкам, включая нулевую',()=>{
+  const bookings=['0','6','8'].map((funnel,i)=>({date:'2026-11-25',funnel,masterIds:['m'+i],comment:'Комментарий '+i}));
+  const rows=warehouseRows(bookings,[],null,'2026-11-25','2026-11-25');
+  assert.equal(filterWarehouse(rows,[],[]).length,3);
+  assert.deepEqual(filterWarehouse(rows,['m0','m1'],['0','8']).map(r=>r.comment),['Комментарий 0']);
+  assert.equal(filterWarehouse(rows,[],['6','8']).length,2);
+  assert.equal(filterWarehouse(rows,['m1'],['0']).length,0);
 });

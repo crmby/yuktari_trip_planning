@@ -142,7 +142,9 @@ function options(select, items, empty) {
 }
 const funnelOptions = () => live ? state.funnelOptions || [] : FUNNELS.map((name,i) => ({id:String(i),name}));
 const funnelLabel = deal => live ? deal.funnelName || funnelOptions().find(f => f.id === String(deal.funnel))?.name || '' : FUNNELS[deal.funnel];
-function refreshCityFilter(){
+function refreshLocationFilters(){
+  const districts=new Set([...(state.districts || []),...state.bookings.map(b=>b.district),...selectedFilter('district')]);
+  options($('#district-filter'),[...districts].filter(Boolean).sort((a,b)=>a.localeCompare(b,'ru')).map(value=>({value,label:value})),'Все районы');
   const cities=new Set(['Минск',...state.bookings.map(b=>locality(b.address).city || b.city),...state.deals.map(d=>d.city),...selectedFilter('city')]);
   options($('#city-filter'),[...cities].filter(Boolean).sort().map(city=>({value:city,label:city})),'Все города');
 }
@@ -151,7 +153,7 @@ function renderSelectors(selectedDealId = contextId || field('dealId').value) {
   routes.unshift({value:RESERVE_ROUTE,label:routeLabel(RESERVE_ROUTE)});
   options($('#route-filter'), routes, 'Все направления');
   options($('#booking-route'), routes, 'Не выбрано');
-  refreshCityFilter();
+  refreshLocationFilters();
   options($('#funnel-filter'), funnelOptions().map(f => ({ value: f.id, label:f.name })), 'Все воронки');
   const masters = state.masters.filter(m=>!m.deletedAt).map(m => ({ value: m.id, label: m.name + (m.active ? '' : ' · неактивен') }));
   options($('#schedule-master'), masters);
@@ -188,13 +190,13 @@ function showView(name) {
 }
 function filteredBookings() {
   const date=$('#sheet-date').value,routes=selectedFilter('route'),masters=selectedFilter('master');
-  const districts=selectedFilter('minsk-district'),funnels=selectedFilter('funnel'),cities=selectedFilter('city'),types=selectedFilter('type'),statuses=selectedFilter('assignment');
+  const districts=selectedFilter('district'),funnels=selectedFilter('funnel'),cities=selectedFilter('city'),types=selectedFilter('type'),statuses=selectedFilter('assignment');
   const search = $('#search-filter').value.trim().toLocaleLowerCase('ru');
   return state.bookings.filter(b => {
     if(b.awaitingExport || cancellingBookings.has(b.id))return false;
     const deal = state.deals.find(d => d.id === b.dealId);
     const location=locality(b.address,addressPoint(deal?.addressValue));
-    return deal && b.date===date && matchesFilter(districts,location.district)
+    return deal && b.date===date && matchesFilter(districts,b.district)
       && matchesFilter(routes,b.route) && matchesFilter(funnels,deal.funnel)
       && matchesFilter(masters,masterIds(b)) && matchesFilter(types,deal.type)
       && matchesFilter(cities,location.city || b.city || deal.city)
@@ -224,11 +226,11 @@ function bookingRow(b, index) {
     return !employee ? 'Сотрудник удален' : employee.name+(employee.deletedAt?' · Сотрудник удален':'');
   }).join(', ')};
   const errors = conflicts(b, state);
-  const district=locality(b.address,addressPoint(deal.addressValue) || (b.lat && b.lon ? {lat:Number(b.lat),lon:Number(b.lon)} : null)).district;
+  const district=b.district;
   return `<tr class="${b.special ? 'row-special ' : ''}${errors.length ? 'row-conflict ' : ''}${b.status === 'cancelled' ? 'row-cancelled' : ''}">
     <td class="slot-cell">${escape(b.windowStart || b.position || 'Время не указано')}<span class="slot-index">№ ${index}</span></td><td>${escape(b.installationDate || '—')}</td>
     <td><span class="cell-title">${contactLink(deal)}</span>${escape(b.city || deal.city)}<span class="cell-detail">${escape(routeLabel(b.route))}</span>${live ? `<a class="text-link cell-detail" href="${escape(deal.url)}" target="_blank" rel="noopener noreferrer">Сделка №${escape(deal.id)}</a>` : `<button class="text-link cell-detail" type="button" data-edit="${escape(b.id)}">Демо-сделка №${escape(deal.id)}</button>`}<span class="cell-detail">${escape(funnelLabel(deal))}</span></td>
-    <td>${escape(normalizeHouse(b.address) || 'Адрес не указан')}${b.apartment ? `<span class="cell-detail">Кв. / офис ${escape(b.apartment)}</span>` : ''}${district ? '<span class="cell-detail">'+escape(district)+' район</span>' : ''}</td><td>${escape(deal.phone || '—')}</td>
+    <td>${escape(normalizeHouse(b.address) || 'Адрес не указан')}${b.apartment ? `<span class="cell-detail">Кв. / офис ${escape(b.apartment)}</span>` : ''}${district ? '<span class="cell-detail">'+escape(district)+'</span>' : ''}</td><td>${escape(deal.phone || '—')}</td>
     <td>${productsNotice(deal)}${deal.products.map(p => `<div class="cell-product">${escape(p.name)}<span class="cell-detail">${escape(p.quantity ?? 1)} × ${money(p.price, p.currency)}</span></div>`).join('')}<span class="cell-detail">Работа: ${b.duration} мин.</span></td>
     <td><span class="cell-window">${b.windowStart && b.windowEnd?escape(b.windowStart)+'–'+escape(b.windowEnd):'Окно приезда не указано'}</span><div class="cell-comment">${escape(b.comment || 'Без дополнительных пожеланий')}</div>${Number.isFinite(minutes(b.actualStart))?`<span class="cell-detail">${assignmentStatus(b)==='assigned'?'Резерв мастера':'Время выезда'}: ${escape(b.actualStart)}–${time(minutes(b.actualStart) + b.duration)}</span>`:''}</td>
     <td><span class="cell-title">${escape(master?.name || 'Не назначен')}</span><span class="assignment-status ${assignmentStatus(b)}"><span class="status-dot" aria-hidden="true"></span>${assignmentStatus(b)==='assigned'?'Мастер назначен':'Ожидает назначения'}</span>${candidateSummary(b)}${b.removalWarning?`<span class="conflict-text">${escape(b.removalWarning)}</span>`:''}${b.wialon?`<span class="cell-detail ${['blocked','conflict','uncertain'].includes(b.wialon.status)?'conflict-text':''}">Wialon${b.wialon.orderId?' №'+escape(b.wialon.orderId):''}: ${escape(b.wialon.status==='sent' ? (masterIds(b).length?'Назначение Wialon проверено.':'Заявка Wialon проверена.') : b.wialon.message || b.wialon.status)}</span>${runtimeInfo.canManage && ['blocked','conflict'].includes(b.wialon.status)?`<button class="text-link" type="button" data-wialon-retry="${escape(b.id)}">Повторить проверку Wialon</button>`:''}`:''}${errors.map(error => `<span class="conflict-text">${escape(error)}</span>`).join('')}</td>
@@ -268,7 +270,7 @@ function renderSheet() {
 }
 function draftFromForm() {
   const data = Object.fromEntries(new FormData(form));
-  return { city: '', region: '', district: '', lat: '', lon: '', ...data, dealId: field('dealId').value, duration: Number(data.duration), position: field('position').value || '09:00', special: false, status: state.bookings.find(b => b.id === editingBooking)?.status === 'done' ? 'done' : 'planned' };
+  return { city: '', region: '', district: state.deals.find(d=>d.id===field('dealId').value)?.district || '', lat: '', lon: '', ...data, dealId: field('dealId').value, duration: Number(data.duration), position: field('position').value || '09:00', special: false, status: state.bookings.find(b => b.id === editingBooking)?.status === 'done' ? 'done' : 'planned' };
 }
 function contactLink(deal){
   const name=escape(deal.client || 'Контакт №'+deal.contactId);
@@ -278,7 +280,7 @@ function contactLink(deal){
 function renderDealInfo() {
   const deal = state.deals.find(d => d.id === field('dealId').value);
   field('address').readOnly=false;
-  $('#deal-info').innerHTML = deal ? `<p><strong>${contactLink(deal)}</strong> · ${escape(deal.phone || '')}</p><p class="muted">${escape(funnelLabel(deal))}</p>${productsNotice(deal)}<ul class="product-list">${deal.products.map(p => `<li><span>${escape(p.name)} × ${escape(p.quantity ?? 1)}</span><span>${money(p.price, p.currency)}</span></li>`).join('')}</ul>` : '';
+  $('#deal-info').innerHTML = deal ? `<p><strong>${contactLink(deal)}</strong> · ${escape(deal.phone || '')}</p><p class="muted">${escape(funnelLabel(deal))}</p>${deal.district?'<p>Район — '+escape(deal.district)+'</p>':''}${productsNotice(deal)}<ul class="product-list">${deal.products.map(p => `<li><span>${escape(p.name)} × ${escape(p.quantity ?? 1)}</span><span>${money(p.price, p.currency)}</span></li>`).join('')}</ul>` : '';
 }
 function updateAvailability() {
   const draft=draftFromForm();
@@ -614,7 +616,7 @@ $('#confirm-dialog').addEventListener('cancel', () => pendingConfirm = null);
 $('#reset-demo').addEventListener('click', () => askConfirm('Сбросить вымышленные записи и графики в этом браузере? Все ваши изменения демо будут заменены исходным примером.', () => {
   const next = createDemoState(); next.revision = state.revision + 1;
   try { localStorage.setItem(STORAGE_KEY, JSON.stringify(next)); } catch { notify('Не удалось сбросить демо: хранилище браузера недоступно.', true); return; }
-  state = next; $('#sheet-date').value = DEMO_DATE; $('#route-filter').value = ROUTES[0]; $('#city-filter').value = ''; $('#minsk-district-filter').value = ''; $('#funnel-filter').value = ''; $('#master-filter').value = ''; $('#type-filter').value = ''; $('#search-filter').value = ''; $('#show-cancelled').checked = false;
+  state = next; $('#sheet-date').value = DEMO_DATE; $('#route-filter').value = ROUTES[0]; $('#city-filter').value = ''; $('#district-filter').value = ''; $('#funnel-filter').value = ''; $('#master-filter').value = ''; $('#type-filter').value = ''; $('#search-filter').value = ''; $('#show-cancelled').checked = false;
   renderAll(); resetBooking(); showView('sheet'); notify('Демонстрационные данные восстановлены.');
 }));
 $('#add-master').addEventListener('click', () => openMaster());
@@ -731,6 +733,7 @@ async function loadLiveCalendar(more = false,refresh=false) {
       if (generation !== calendarGeneration) return;
       if (first && !more) state.bookings = state.bookings.filter(b => b.date !== date);
       first = false;
+      state.districts=result.districts || [];
       state.deals=mergeRows(state.deals,result.deals,'id');
       void syncNextAssignment(result.bookings);
       state.bookings=mergeRows(state.bookings,result.bookings,'dealId');
@@ -741,7 +744,7 @@ async function loadLiveCalendar(more = false,refresh=false) {
       renderSheet();
       if (!cursor) break;
     }
-    refreshCityFilter();
+    refreshLocationFilters();
     loadedDate=date;
     $('#calendar-more').hidden = !calendarCursor;
   } catch (error) { if (generation === calendarGeneration) notify(error.message, true); }
@@ -934,7 +937,7 @@ $('#retry-connection').addEventListener('click', () => initializeRuntime());
 createPicker($('#deal-search'),$('#booking-deal'));
 createPicker($('#employee-search'),$('#master-employee'));
 const showAddressMap=setupMaps({field,notify,escape,masterNames,state:()=>state,api,live:()=>live});
-const warehouse=setupWarehouse({api,live:()=>live,state:()=>state,escape});
+const warehouse=setupWarehouse({api,live:()=>live,state:()=>state,escape,options});
 const scheduleUI=setupSchedule({saveCalendar,state:()=>state,canManage:()=>!live || Boolean(runtimeInfo.canManage),routeOptions,notify,escape,dateLabel});
 renderAll(); resetBooking();
 loadingSheet(true);
@@ -987,4 +990,4 @@ $('#add-access-employee').addEventListener('click',()=>{
   removedAccess.delete(userId);
   select.value='';$('#access-employee-search').value='';renderAccess();
 });
-$('#minsk-district-filter').addEventListener('change',renderSheet);
+$('#district-filter').addEventListener('change',renderSheet);

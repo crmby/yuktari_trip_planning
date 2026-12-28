@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import { ROUTE_DIRECTORY_FIELD, CONTACT_FIELDS, DEAL_FIELDS, PLANNING_FUNNEL_IDS, normalizeField, ADDRESS_FALLBACK_FIELDS } from './fields.js';
+import { CONTACT_DISTRICT_FIELD, ROUTE_DIRECTORY_FIELD, CONTACT_FIELDS, DEAL_FIELDS, PLANNING_FUNNEL_IDS, normalizeField, ADDRESS_FALLBACK_FIELDS } from './fields.js';
 import { AppError, requireId } from './errors.js';
 import { mapConcurrent } from './concurrency.js';
 
@@ -34,6 +34,17 @@ export function crmTime(value) {
   const date = new Date(text);
   return text && !Number.isNaN(date.getTime()) ? new Intl.DateTimeFormat('en-GB', { timeZone: 'Europe/Minsk', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(date) : '';
 }
+function districtName(contact,field){
+  if(!field)return '';
+  const raw=contact[field.key];
+  const names=(Array.isArray(raw)?raw:[raw]).map(value=>{
+    const id=scalar(value?.id ?? value?.ID ?? value).trim();
+    const item=field.items.find(i=>String(i.id ?? i.ID)===id);
+    return scalar(item?.value ?? item?.VALUE ?? item?.name ?? value?.value ?? value?.VALUE ?? value).trim().replace(/\s+/g,' ');
+  });
+  return [...new Set(names.filter(Boolean))].join(', ');
+}
+
 function bindFields(schema, mapping) {
   const result = {};
   for (const [property, code] of Object.entries(mapping)) {
@@ -81,11 +92,17 @@ export function createCrm(call, { routeIblockId = '', referenceStore } = {}) {
     }
     throw new AppError(502, 'CATEGORIES_INCOMPLETE', 'Не удалось полностью загрузить воронки Битрикс24.');
   }
-  async function metadata(context,{refresh=false}={}) { return cached(context,'metadata-v4',refresh,async()=>{
+  async function metadata(context,{refresh=false}={}) { return cached(context,'metadata-v5',refresh,async()=>{
     const [deal, contact, fields, categories] = await Promise.all([
       api('/deals/fields', context), api('/contacts/fields', context), api('/userfields/contacts', context), categoriesFor(context),
     ]);
     const mapping = { deal: bindFields(deal.data, DEAL_FIELDS), contact: bindFields(contact.data, CONTACT_FIELDS), fallback:Object.fromEntries(Object.entries(ADDRESS_FALLBACK_FIELDS).map(([property,code])=>[property,Object.keys(contact.data.fields || {}).find(key=>normalizeField(key)===normalizeField(code))])) };
+    // Район читаем отдельно от полей, которые приложение записывает в контакт.
+    const districtKey=Object.keys(contact.data.fields || {}).find(k=>normalizeField(k)===normalizeField(CONTACT_DISTRICT_FIELD));
+    const districtField=asArray(fields.data).find(f=>normalizeField(f.fieldName)===normalizeField(CONTACT_DISTRICT_FIELD));
+    if(districtKey)mapping.district={key:districtKey,items:[
+      ...asArray(contact.data.fields[districtKey].items),...asArray(districtField?.list),...asArray(districtField?.items)
+    ]};
     const field = asArray(fields.data).find(f => normalizeField(f.fieldName) === normalizeField(ROUTE_DIRECTORY_FIELD));
     const settings = field?.settings || {};
     const iblockId = requireId(routeIblockId || settings.IBLOCK_ID || settings.iblockId, 'инфоблока маршрутов (настройки поля контакта)');
@@ -180,6 +197,7 @@ export function createCrm(call, { routeIblockId = '', referenceStore } = {}) {
       closed:['S','F'].includes(scalar(deal.stageSemanticId)) || ['Y','1','TRUE'].includes(scalar(deal.closed).toUpperCase()),
       type: Number(deal.companyId) > 0 ? 'company' : 'individual',
       client: [contact.lastName, contact.name, contact.secondName].filter(Boolean).join(' ') || scalar(deal.title),
+      district:districtName(contact,meta.district),
       phone: scalar(contact.phone), address: scalar(c('address')).split('|')[0].trim() || ['city','street','house'].map(key=>scalar(contact[meta.fallback?.[key]])).filter(Boolean).join(', '), addressValue:scalar(c('address')), apartment: scalar(c('apartment')),
       date: crmDate(d('date')), windowStart: crmTime(d('windowStart')), windowEnd: crmTime(d('windowEnd')),
       comment: scalar(d('comment')), installationDate: crmDate(c('installationDate')),
@@ -220,7 +238,7 @@ export function createCrm(call, { routeIblockId = '', referenceStore } = {}) {
   async function loadPageContacts(rows,meta,context,cache){
     const ids=[...new Set(rows.filter(row=>Object.hasOwn(row,meta.deal.date.key)).map(row=>String(row.contactId)).filter(id=>/^[1-9]\d{0,14}$/.test(id)))];
     if(ids.length<2)return;
-    const select=['id','name','lastName','secondName','phone',...Object.values(meta.contact).map(f=>f.key),...Object.values(meta.fallback).filter(Boolean)];
+    const select=['id','name','lastName','secondName','phone',...Object.values(meta.contact).map(f=>f.key),...Object.values(meta.fallback).filter(Boolean),...(meta.district?[meta.district.key]:[])];
     const query=new URLSearchParams({filter:JSON.stringify({id:{$in:ids.map(Number)}}),select:[...new Set(select)].join(','),limit:String(ids.length),withTotal:'false'});
     try{
       const page=await api('/contacts?'+query,context);

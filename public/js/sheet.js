@@ -18,7 +18,7 @@ export function matchesFilter(values,value){
 
 export function setupFilters(){
   const controls=new Map();
-  for(const select of document.querySelectorAll('.filters select')){
+  for(const select of document.querySelectorAll('.filters select, .warehouse-period select')){
     const label=select.parentElement;
     const caption=label.firstChild.textContent.trim();
     const wrapper=document.createElement('div');

@@ -1,11 +1,11 @@
-import { ROUTE_DIRECTORY_FIELD, CONTACT_FIELDS, DEAL_FIELDS, ADDRESS_FALLBACK_FIELDS } from '../../src/bitrix/fields.js';
+import { CONTACT_DISTRICT_FIELD, ROUTE_DIRECTORY_FIELD, CONTACT_FIELDS, DEAL_FIELDS, ADDRESS_FALLBACK_FIELDS } from '../../src/bitrix/fields.js';
 import { createCrm } from '../../src/bitrix/crm.js';
 import { FUNNELS, createDemoState } from '../../public/js/planner.js';
 
 export const context = { id:'7', name:'Тестовый менеджер', isAdmin:true, portal:'example.bitrix24.by', authorization:'Bearer vibe_session_test' };
 const canonical = code => 'ufCrm' + code.replace('UF_CRM_', '').replaceAll('_', '');
 export function fixture() {
-  const contactKeys = Object.fromEntries(Object.entries({...CONTACT_FIELDS,route:ROUTE_DIRECTORY_FIELD}).map(([p,c])=>[p,canonical(c)]));
+  const contactKeys = Object.fromEntries(Object.entries({...CONTACT_FIELDS,district:CONTACT_DISTRICT_FIELD,route:ROUTE_DIRECTORY_FIELD}).map(([p,c])=>[p,canonical(c)]));
   const dealKeys = Object.fromEntries(Object.entries({...DEAL_FIELDS,duration:'UF_CRM_1795679140'}).map(([p,c])=>[p,canonical(c)]));
   const schema = keys => ({fields:Object.fromEntries(Object.entries(keys).map(([p,key])=>[key,{type:p==='duration'?'double':p==='date'||p==='installationDate'?'date':'string'}]))});
   const deals = new Map(['101','102'].map((id,i)=>[id,{id, title:`Тестовая сделка ${id}`, categoryId:'0',contactId:String(201+i),currency:'BYN',stageSemanticId:'P',...Object.fromEntries(Object.entries(dealKeys).map(([p,key])=>[key,({date:'',windowStart:'',windowEnd:'',duration:30,comment:'Отдельный комментарий',installationDate:'2023-05-10'})[p]]))}]));
